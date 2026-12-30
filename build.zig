@@ -18,6 +18,18 @@ pub fn build(b: *std.Build) void {
     const cpui_lib = b.addLibrary(.{ .name = "cpui", .root_module = mod });
     b.installArtifact(cpui_lib);
 
+    // Offline showcase generator: zig build demo
+    const demo_mod = b.createModule(.{
+        .root_source_file = b.path("src/demo.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "cpui", .module = mod }},
+    });
+    const demo_exe = b.addExecutable(.{ .name = "cpui-demo", .root_module = demo_mod });
+    const demo_run = b.addRunArtifact(demo_exe);
+    const demo_step = b.step("demo", "Render component showcase PNGs (widgets.png, graphics.png)");
+    demo_step.dependOn(&demo_run.step);
+
     const test_mod = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,

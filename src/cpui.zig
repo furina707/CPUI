@@ -11,6 +11,7 @@ pub const Context = context.Context;
 pub const Theme = context.Theme;
 pub const Canvas = context.Canvas;
 pub const Color = context.Color;
+pub const Id = context.Id;
 pub const Rect = context.Rect;
 pub const Event = context.Event;
 pub const EventKind = context.EventKind;
