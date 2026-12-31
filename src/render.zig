@@ -57,6 +57,17 @@ pub inline fn scaleAlpha(c: Rgba, factor: f32) Rgba {
     return .{ .r = c.r, .g = c.g, .b = c.b, .a = @intFromFloat(@round(std.math.clamp(@as(f32, @floatFromInt(c.a)) / 255.0 * factor, 0, 1) * 255.0)) };
 }
 
+/// 4x4 ordered Bayer dither matrix to remove 8-bit banding in smooth gradients.
+const BAYER4 = [16]f32{ 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+inline fn ditherOffset(x: i32, y: i32) f32 {
+    return (BAYER4[@as(usize, @intCast((y & 3) * 4 + (x & 3)))] + 0.5) / 16.0 - 0.5;
+}
+
+inline fn blendChannel(src: f32, dst: f32, a: f32, d: f32) u8 {
+    return @intFromFloat(std.math.clamp(src * a + dst * (1.0 - a) + d, 0, 255));
+}
+
 pub const Rect = struct {
     x: f32,
     y: f32,
@@ -154,10 +165,10 @@ pub const Canvas = struct {
         const db: f32 = @floatFromInt(dst & 0xff);
         const dg: f32 = @floatFromInt(dst >> 8 & 0xff);
         const dr: f32 = @floatFromInt(dst >> 16 & 0xff);
-        const inv = 1.0 - alpha_f;
-        const ob: u8 = @intFromFloat(@round(@as(f32, @floatFromInt(c.b)) * alpha_f + db * inv));
-        const og: u8 = @intFromFloat(@round(@as(f32, @floatFromInt(c.g)) * alpha_f + dg * inv));
-        const orr: u8 = @intFromFloat(@round(@as(f32, @floatFromInt(c.r)) * alpha_f + dr * inv));
+        const d = ditherOffset(x, y);
+        const ob = blendChannel(@floatFromInt(c.b), db, alpha_f, d);
+        const og = blendChannel(@floatFromInt(c.g), dg, alpha_f, d);
+        const orr = blendChannel(@floatFromInt(c.r), dr, alpha_f, d);
         self.px[idx] = 0xff000000 | (@as(u32, orr) << 16) | (@as(u32, og) << 8) | ob;
     }
 
@@ -732,6 +743,61 @@ pub const Canvas = struct {
                 self.writeBlend(dx, dy, .{ .r = c.r, .g = c.g, .b = c.b, .a = a }, 1.0);
             }
         }
+    }
+
+    /// Box-filter downsample by an integer factor (2x/3x/4x supersampling AA).
+    /// dst must be at least (width / factor) x (height / factor).
+    pub fn downsampleInto(self: *const Canvas, dst: *Canvas, factor: u32) void {
+        const f: u32 = @max(1, factor);
+        const fi: i32 = @intCast(f);
+        const fw: usize = @intCast(f);
+        const dw = @divTrunc(self.width, fi);
+        const dh = @divTrunc(self.height, fi);
+        if (dw <= 0 or dh <= 0) return;
+        if (f == 1) {
+            var y: i32 = 0;
+            while (y < dh) : (y += 1) {
+                const row = @as(usize, @intCast(y)) * @as(usize, @intCast(self.width));
+                const drow = @as(usize, @intCast(y)) * @as(usize, @intCast(dst.width));
+                @memcpy(dst.px[drow .. drow + @as(usize, @intCast(dw))], self.px[row .. row + @as(usize, @intCast(dw))]);
+            }
+            return;
+        }
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(f * f));
+        const sw: usize = @intCast(self.width);
+        const dw_us: usize = @intCast(dst.width);
+        var y: i32 = 0;
+        while (y < dh) : (y += 1) {
+            var x: i32 = 0;
+            while (x < dw) : (x += 1) {
+                var sr: f32 = 0;
+                var sg: f32 = 0;
+                var sb: f32 = 0;
+                var sy: i32 = 0;
+                while (sy < fi) : (sy += 1) {
+                    const row = @as(usize, @intCast(y * fi + sy)) * sw;
+                    const base = row + @as(usize, @intCast(x * fi));
+                    var sx: usize = 0;
+                    while (sx < fw) : (sx += 1) {
+                        const p = self.px[base + sx];
+                        sr += @floatFromInt((p >> 16) & 0xff);
+                        sg += @floatFromInt((p >> 8) & 0xff);
+                        sb += @floatFromInt(p & 0xff);
+                    }
+                }
+                dst.px[@as(usize, @intCast(y)) * dw_us + @as(usize, @intCast(x))] =
+                    0xff000000 | (@as(u32, @intFromFloat(sr * inv)) << 16) |
+                    (@as(u32, @intFromFloat(sg * inv)) << 8) | @as(u32, @intFromFloat(sb * inv));
+            }
+        }
+    }
+
+    /// Allocate a new canvas box-filtered down by `factor` (SSAA export).
+    pub fn downsample(self: *const Canvas, alloc: std.mem.Allocator, factor: u32) !Canvas {
+        const f: u32 = @max(1, factor);
+        var out = try Canvas.init(alloc, @divTrunc(self.width, @as(i32, @intCast(f))), @divTrunc(self.height, @as(i32, @intCast(f))));
+        self.downsampleInto(&out, f);
+        return out;
     }
 
     /// Save PNG (writes RGBA8). `alloc` is used for temporary conversion.

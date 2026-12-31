@@ -7,11 +7,12 @@
 ![widgets](widgets.png)
 ![graphics](graphics.png)
 
-运行 `zig build demo` 可重新生成这两张预览图。
+运行 `zig build demo` 可重新生成这两张 2× 高清预览图（2160×1200 / 1920×1280）。
 
 ## 特性
 - 软件光栅化：抗锯齿圆角矩形、渐变、多层悬浮阴影、高斯近似磨砂模糊、玻璃高光、圆形、线条、文本（含中文/数字字体）、PNG 导出
 - 磨砂玻璃与悬浮：可配置模糊半径/着色/内描边/光泽的玻璃面板，悬停平滑上浮与辉光反馈
+- 高清渲染：原生 HiDPI 感知、2× 超采样抗锯齿（`runHd` / `Canvas.downsample`）、有序抖动消除渐变色带
 - Flex 布局（行/列、grow/fit/px、padding/gap/align）、嵌套裁剪栈
 - 完整输入路由：鼠标、滚轮、右键、键盘、焦点、剪贴板（Win32 系统剪贴板）
 - 控件：按钮、开关、复选框、滑块、文本输入框、自定义绘制区域
@@ -63,6 +64,11 @@ ctx.closeBox();
 也可直接在 `BoxStyle` 中设置 `glass / glass_blur / glass_tint / glass_border / gloss / float / elevation / hover_lift / glow`，
 或在 `Canvas` 层调用 `blurBackdrop`、`frostedGlass`、`blendLinearGradient`、`glossSheen`、`elevatedShadow`。
 所有控件（按钮、图标按钮、开关、复选框、滑块、输入框）均带平滑悬浮进度 `State.hover_t`，驱动上浮、辉光与顶部高光。
+
+### 高清化 / 超采样
+- 窗口宿主已启用 `PER_MONITOR_AWARE_V2`，默认按真实 DPI 物理像素渲染；调用 `cpui.win32.runHd(..., 2, hook)` 可开启 2× 超采样（SSAA），离屏渲染后经盒式滤波降采样到物理像素，文字与圆角边缘更锐利。
+- 离线导出时可将 `ctx.scale = 2` 并以 2× 画布尺寸渲染，再调用 `canvas.downsample(alloc, 2)` 得到超采样抗锯齿的 1× PNG，或直接保存 2× 高清图。
+- 半透明混合与光泽渐变使用 4×4 Bayer 有序抖动，避免大面积平滑渐变出现 8-bit 色带。
 
 最小示例：
 ```zig

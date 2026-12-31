@@ -64,9 +64,11 @@ fn drawDeco(cnv: *cpui.Canvas, ctx: *cpui.Context, r: cpui.Rect, _: ?*anyopaque)
 }
 
 fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
-    const W: i32 = 1080;
-    const H: i32 = 600;
+    const HD: f32 = 2.0; // 2x supersampled output (2160x1200)
+    const W: i32 = 1080 * @as(i32, @intFromFloat(HD));
+    const H: i32 = 600 * @as(i32, @intFromFloat(HD));
     var ctx = cpui.Context.init(alloc);
+    ctx.scale = HD;
     defer ctx.deinit();
     var cnv = try cpui.Canvas.init(alloc, W, H);
     defer alloc.free(cnv.px);
@@ -174,9 +176,11 @@ fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
 }
 
 fn renderGraphics(alloc: std.mem.Allocator, path: []const u8) !void {
-    const W: i32 = 960;
-    const H: i32 = 640;
+    const HD: f32 = 2.0; // 2x supersampled output (1920x1280)
+    const W: i32 = 960 * @as(i32, @intFromFloat(HD));
+    const H: i32 = 640 * @as(i32, @intFromFloat(HD));
     var ctx = cpui.Context.init(alloc);
+    ctx.scale = HD;
     defer ctx.deinit();
     var cnv = try cpui.Canvas.init(alloc, W, H);
     defer alloc.free(cnv.px);
@@ -185,7 +189,7 @@ fn renderGraphics(alloc: std.mem.Allocator, path: []const u8) !void {
     _ = HOVER_CARD;
     for (0..10) |_| {
         ctx.time_ms +%= 16;
-        ctx.pushEvent(.{ .kind = .mouse_move, .x = 480, .y = 240 });
+        ctx.pushEvent(.{ .kind = .mouse_move, .x = @as(f32, @floatFromInt(W)) * 0.5, .y = @as(f32, @floatFromInt(H)) * 0.375 });
         ctx.beginFrame(@floatFromInt(W), @floatFromInt(H));
         addAuroraBackdrop(&ctx);
 

@@ -179,10 +179,16 @@ const GWLP_USERDATA: i32 = -21;
 const HostState = struct {
     ctx: *ctx_mod.Context,
     fb: std.ArrayListUnmanaged(u32) = .empty,
+    /// Offscreen supersampled framebuffer (used when ss > 1).
+    ss_fb: std.ArrayListUnmanaged(u32) = .empty,
     gdi_buf: std.ArrayListUnmanaged(u32) = .empty,
     w: i32 = 0,
     h: i32 = 0,
     dpi: f32 = 96,
+    /// Integer supersampling factor (1 = native HiDPI, 2 = 2x SSAA).
+    ss: u32 = 1,
+    /// Logical-to-physical DPI scale before supersampling.
+    base_scale: f32 = 1,
     pending_render: bool = true,
     dragging: bool = false,
     drag_x: i32 = 0,
@@ -202,6 +208,12 @@ fn modifiers(hwnd: win32.HWND) struct { ctrl: bool, shift: bool, alt: bool } {
     const shift = (@as(u16, @bitCast(win32.GetKeyState(0x10))) & 0x8000) != 0;
     const alt = (@as(u16, @bitCast(win32.GetKeyState(0x12))) & 0x8000) != 0;
     return .{ .ctrl = ctrl, .shift = shift, .alt = alt };
+}
+
+/// Convert client-pixel coordinates into the supersampled canvas space.
+inline fn scaledPt(s: *const HostState, x: f32, y: f32) [2]f32 {
+    const f = @as(f32, @floatFromInt(s.ss));
+    return .{ x * f, y * f };
 }
 
 fn mapKey(vk: u32) ctx_mod.Key {
@@ -258,7 +270,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isi
         WM_PAINT => {
             var ps: win32.PAINTSTRUCT = undefined;
             const dc = win32.BeginPaint(hwnd, &ps);
-            if (st) |s| present(s.ctx, hwnd, &s.fb, &s.gdi_buf, &s.w, &s.h, dc);
+            if (st) |s| present(s, hwnd, dc);
             _ = win32.EndPaint(hwnd, &ps);
             return 0;
         },
@@ -291,7 +303,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isi
                         return 0;
                     }
                 }
-                c.pushEvent(.{ .kind = .mouse_move, .x = mx, .y = my });
+                const pt = if (st) |s| scaledPt(s, mx, my) else .{ mx, my };
+                c.pushEvent(.{ .kind = .mouse_move, .x = pt[0], .y = pt[1] });
                 return 0;
             },
             WM_LBUTTONDOWN => {
@@ -300,14 +313,15 @@ fn wndProc(hwnd: win32.HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isi
                 // Borderless window close button hot zone (matches drawn rect)
                 if (st) |s| {
                     const scale = s.ctx.scale;
-                    const btn: ctx_mod.Rect = .init(@as(f32, @floatFromInt(s.w)) - 46 * scale, 10 * scale, 28 * scale, 26 * scale);
-                    if (btn.contains(mx, my)) {
+                    const pt = scaledPt(s, mx, my);
+                    const btn: ctx_mod.Rect = .init(@as(f32, @floatFromInt(s.w * @as(i32, @intCast(s.ss)))) - 46 * scale, 10 * scale, 28 * scale, 26 * scale);
+                    if (btn.contains(pt[0], pt[1])) {
                         _ = win32.DestroyWindow(hwnd);
                         return 0;
                     }
                 }
                 // Top strip drag-to-move (only when Alt held or on empty top margin, never over buttons)
-                if (st != null and my < 6 * (st.?.ctx.scale) and (modifiers(hwnd).alt or mx < 100 * (st.?.ctx.scale))) {
+                if (st != null and my < 6 * (st.?.base_scale) and (modifiers(hwnd).alt or mx < 100 * (st.?.base_scale))) {
                     st.?.dragging = true;
                     var wp: win32.POINT = .{ .x = @intFromFloat(mx), .y = @intFromFloat(my) };
                     _ = win32.ClientToScreen(hwnd, &wp);
@@ -319,7 +333,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isi
                     return 0;
                 }
                 const m = modifiers(hwnd);
-                c.pushEvent(.{ .kind = .mouse_down, .x = mx, .y = my, .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt });
+                const pt = if (st) |s| scaledPt(s, mx, my) else .{ mx, my };
+                c.pushEvent(.{ .kind = .mouse_down, .x = pt[0], .y = pt[1], .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt });
                 _ = win32.SetCapture(hwnd);
                 _ = win32.SetFocus(hwnd);
                 return 0;
@@ -335,7 +350,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isi
                 const mx: f32 = @floatFromInt(loWord(l));
                 const my: f32 = @floatFromInt(hiWord(l));
                 const m = modifiers(hwnd);
-                c.pushEvent(.{ .kind = .mouse_up, .x = mx, .y = my, .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt });
+                const pt = if (st) |s| scaledPt(s, mx, my) else .{ mx, my };
+                c.pushEvent(.{ .kind = .mouse_up, .x = pt[0], .y = pt[1], .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt });
                 _ = win32.ReleaseCapture();
                 return 0;
             },
@@ -343,7 +359,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isi
                 const mx: f32 = @floatFromInt(loWord(l));
                 const my: f32 = @floatFromInt(hiWord(l));
                 const m = modifiers(hwnd);
-                c.pushEvent(.{ .kind = .right_down, .x = mx, .y = my, .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt });
+                const pt = if (st) |s| scaledPt(s, mx, my) else .{ mx, my };
+                c.pushEvent(.{ .kind = .right_down, .x = pt[0], .y = pt[1], .ctrl = m.ctrl, .shift = m.shift, .alt = m.alt });
                 return 0;
             },
             WM_RBUTTONUP => {
@@ -353,14 +370,16 @@ fn wndProc(hwnd: win32.HWND, msg: u32, w: usize, l: isize) callconv(.winapi) isi
             WM_MBUTTONDOWN => {
                 const mx: f32 = @floatFromInt(loWord(l));
                 const my: f32 = @floatFromInt(hiWord(l));
-                c.pushEvent(.{ .kind = .middle_down, .x = mx, .y = my });
+                const pt = if (st) |s| scaledPt(s, mx, my) else .{ mx, my };
+                c.pushEvent(.{ .kind = .middle_down, .x = pt[0], .y = pt[1] });
                 _ = win32.SetCapture(hwnd);
                 return 0;
             },
             WM_MBUTTONUP => {
                 const mx: f32 = @floatFromInt(loWord(l));
                 const my: f32 = @floatFromInt(hiWord(l));
-                c.pushEvent(.{ .kind = .middle_up, .x = mx, .y = my });
+                const pt = if (st) |s| scaledPt(s, mx, my) else .{ mx, my };
+                c.pushEvent(.{ .kind = .middle_up, .x = pt[0], .y = pt[1] });
                 _ = win32.ReleaseCapture();
                 return 0;
             },
@@ -438,19 +457,25 @@ fn osClipboardSet(c: *ctx_mod.Context, txt: []const u8) void {
     }
 }
 
-fn present(ctx: *ctx_mod.Context, hwnd: win32.HWND, fb: *std.ArrayListUnmanaged(u32), gdi_buf: *std.ArrayListUnmanaged(u32), w: *i32, h: *i32, dc: ?*anyopaque) void {
+fn present(st: *HostState, hwnd: win32.HWND, dc: ?*anyopaque) void {
+    const ctx = st.ctx;
     var rc: win32.RECT = undefined;
     _ = win32.GetClientRect(hwnd, &rc);
     const cw = rc.right - rc.left;
     const ch = rc.bottom - rc.top;
     if (cw <= 0 or ch <= 0) return;
-    if (cw != w.* or ch != h.* or fb.items.len != @as(usize, @intCast(cw * ch))) {
-        w.* = cw;
-        h.* = ch;
-        fb.resize(ctx.alloc, @intCast(cw * ch)) catch return;
+    const ss: i32 = @intCast(st.ss);
+    const rw = cw * ss;
+    const rh = ch * ss;
+    if (cw != st.w or ch != st.h or st.fb.items.len != @as(usize, @intCast(cw * ch))) {
+        st.w = cw;
+        st.h = ch;
+        st.fb.resize(ctx.alloc, @intCast(cw * ch)) catch return;
     }
-    var canvas = render.Canvas.fromBuffer(fb.items, cw, ch);
-    ctx.beginFrame(@floatFromInt(cw), @floatFromInt(ch));
+    if (ss > 1) st.ss_fb.resize(ctx.alloc, @intCast(rw * rh)) catch return;
+    const hi_buf = if (ss > 1) st.ss_fb.items else st.fb.items;
+    var canvas = render.Canvas.fromBuffer(hi_buf, rw, rh);
+    ctx.beginFrame(@floatFromInt(rw), @floatFromInt(rh));
     // Note: app builder callback is invoked via global hook below
     if (build_hook) |hook| hook(ctx);
     ctx.endFrame(&canvas);
@@ -458,18 +483,24 @@ fn present(ctx: *ctx_mod.Context, hwnd: win32.HWND, fb: *std.ArrayListUnmanaged(
 
     // Borderless window close button (rounded, always on top)
     const s = ctx.scale;
-    const btn: render.Rect = .init(@as(f32, @floatFromInt(cw)) - 46 * s, 10 * s, 28 * s, 26 * s);
+    const btn: render.Rect = .init(@as(f32, @floatFromInt(rw)) - 46 * s, 10 * s, 28 * s, 26 * s);
     const hover_x = btn.contains(ctx.mouse_x, ctx.mouse_y);
     canvas.fillRoundRect(btn, 6 * s, if (hover_x) 0xd94362 else 0x212a3d);
     _ = ctx.fonts.drawCentered(&canvas, btn, "×", 15 * s, if (hover_x) 0xffffff else 0xa7b2c9, false);
 
-    gdi_buf.clearRetainingCapacity();
-    gdi_buf.resize(ctx.alloc, @intCast(cw * ch)) catch return;
-    for (canvas.px, 0..) |p, i| {
+    // Box-filter supersampled canvas down to physical client pixels (SSAA).
+    if (ss > 1) {
+        var lo = render.Canvas.fromBuffer(st.fb.items, cw, ch);
+        canvas.downsampleInto(&lo, @intCast(ss));
+    }
+
+    st.gdi_buf.clearRetainingCapacity();
+    st.gdi_buf.resize(ctx.alloc, @intCast(cw * ch)) catch return;
+    for (st.fb.items, 0..) |p, i| {
         // canvas.px is 0xAARRGGBB. On little-endian x86, BGRA byte order in memory is:
         // byte0=B, byte1=G, byte2=R, byte3=A -> u32 value = 0xAARRGGBB (identical!).
         // (Previously swapped R/B here, turning purple into pink, orange into blue!)
-        gdi_buf.items[i] = p | 0xff000000;
+        st.gdi_buf.items[i] = p | 0xff000000;
     }
 
     var bmi: win32.BITMAPINFO = .{};
@@ -477,7 +508,7 @@ fn present(ctx: *ctx_mod.Context, hwnd: win32.HWND, fb: *std.ArrayListUnmanaged(
     bmi.bmiHeader.biHeight = -ch;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
-    _ = win32.StretchDIBits(dc, 0, 0, cw, ch, 0, 0, cw, ch, gdi_buf.items.ptr, &bmi, 0, 0x00CC0020);
+    _ = win32.StretchDIBits(dc, 0, 0, cw, ch, 0, 0, cw, ch, st.gdi_buf.items.ptr, &bmi, 0, 0x00CC0020);
 }
 
 pub const BuildHook = *const fn (*ctx_mod.Context) void;
@@ -500,7 +531,16 @@ pub fn run(alloc: std.mem.Allocator, title: []const u8, width: i32, height: i32,
     try runWithPaint(alloc, title, width, height, scale, hook, null);
 }
 
+/// Win32 host with explicit supersampling factor (e.g. 2 for 2x SSAA on HiDPI).
+pub fn runHd(alloc: std.mem.Allocator, title: []const u8, width: i32, height: i32, scale: f32, supersample: u32, hook: BuildHook) !void {
+    try runWithPaintHd(alloc, title, width, height, scale, supersample, hook, null);
+}
+
 pub fn runWithPaint(alloc: std.mem.Allocator, title: []const u8, width: i32, height: i32, scale: f32, hook: BuildHook, ph: ?PaintHook) !void {
+    try runWithPaintHd(alloc, title, width, height, scale, 1, hook, ph);
+}
+
+pub fn runWithPaintHd(alloc: std.mem.Allocator, title: []const u8, width: i32, height: i32, scale: f32, supersample: u32, hook: BuildHook, ph: ?PaintHook) !void {
     paint_hook = ph;
     defer paint_hook = null;
     const ctx = try alloc.create(ctx_mod.Context);
@@ -509,7 +549,7 @@ pub fn runWithPaint(alloc: std.mem.Allocator, title: []const u8, width: i32, hei
         alloc.destroy(ctx);
     }
     ctx.* = ctx_mod.Context.init(alloc);
-    ctx.scale = scale;
+    ctx.scale = scale * @as(f32, @floatFromInt(@max(1, supersample)));
     ctx.clipboard_get = osClipboardGet;
     ctx.clipboard_set = osClipboardSet;
     build_hook = hook;
@@ -530,8 +570,9 @@ pub fn runWithPaint(alloc: std.mem.Allocator, title: []const u8, width: i32, hei
     const title_w = try std.unicode.utf8ToUtf16LeAllocZ(alloc, title);
     defer alloc.free(title_w);
 
-    var hs = HostState{ .ctx = ctx, .w = width, .h = height };
+    var hs = HostState{ .ctx = ctx, .w = width, .h = height, .ss = @max(1, supersample) };
     defer hs.fb.deinit(alloc);
+    defer hs.ss_fb.deinit(alloc);
     defer hs.gdi_buf.deinit(alloc);
 
     // Create window first to query real DPI, then size to fit within the screen work area
@@ -555,7 +596,9 @@ pub fn runWithPaint(alloc: std.mem.Allocator, title: []const u8, width: i32, hei
     ) orelse return error.CreateWindowFailed;
 
     const dpi: f32 = @floatFromInt(win32.GetDpiForWindow(hwnd));
-    if (scale <= 0) ctx.scale = dpi / 96.0 else ctx.scale = scale * (dpi / 96.0);
+    const base_scale: f32 = if (scale <= 0) dpi / 96.0 else scale * (dpi / 96.0);
+    hs.base_scale = base_scale;
+    ctx.scale = base_scale * @as(f32, @floatFromInt(hs.ss));
     // Desired client size in physical pixels, clamped to fit inside screen with margin
     const ww: i32 = @intFromFloat(@min(screen_w - 40, @as(f32, @floatFromInt(width)) * (dpi / 96.0)));
     const wh: i32 = @intFromFloat(@min(screen_h - 40, @as(f32, @floatFromInt(height)) * (dpi / 96.0)));
@@ -591,4 +634,3 @@ pub fn runWithPaint(alloc: std.mem.Allocator, title: []const u8, width: i32, hei
         if (win32.DwmFlush() < 0) win32.Sleep(fallback_ms);
     }
 }
-

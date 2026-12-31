@@ -471,3 +471,39 @@ test "Glass/float boxes allocate blur scratch and animate hover lift" {
     try testing.expect(pair.ctx.nodes.items[glass_idx].visual_offset_y < -1);
     try testing.expect(pair.ctx.blur_scratch.items.len >= 400 * 300 * 2);
 }
+
+// ----- 5. High-DPI / supersampling tests -----
+
+test "Canvas downsample averages 2x supersampled blocks" {
+    var hi = try cpui.Canvas.init(testing.allocator, 8, 8);
+    defer testing.allocator.free(hi.px);
+    for (0..8) |y| {
+        for (0..8) |x| {
+            const col: u32 = if (x % 2 == 0) 0xff0000 else 0x0000ff;
+            hi.px[y * 8 + x] = 0xff000000 | col;
+        }
+    }
+    const lo = try hi.downsample(testing.allocator, 2);
+    defer testing.allocator.free(lo.px);
+    try testing.expectEqual(@as(i32, 4), lo.width);
+    try testing.expectEqual(@as(i32, 4), lo.height);
+    const p = lo.px[1 * 4 + 1];
+    try testing.expect(((p >> 16) & 0xff) >= 120 and ((p >> 16) & 0xff) <= 135);
+    try testing.expect((p & 0xff) >= 120 and (p & 0xff) <= 135);
+}
+
+test "HiDPI scale doubles physical layout dimensions" {
+    var pair = try setupCtx();
+    defer cleanup(&pair);
+    pair.ctx.scale = 2.0;
+    const B = struct {
+        fn build(ctx: *cpui.Context) void {
+            _ = ctx.beginBox(.{ .w = .px(50), .h = .px(20) });
+            ctx.closeBox();
+        }
+    };
+    runFrame(&pair.ctx, &pair.cnv, B.build);
+    const outer = pair.ctx.nodes.items[pair.ctx.root_idx].first_child.?;
+    try testing.expectApproxEqAbs(100, pair.ctx.nodes.items[outer].rect.w, 0.01);
+    try testing.expectApproxEqAbs(40, pair.ctx.nodes.items[outer].rect.h, 0.01);
+}
