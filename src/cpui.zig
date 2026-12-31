@@ -37,5 +37,7 @@ pub const sliderEx = widgets.sliderEx;
 pub const progressBar = widgets.progressBar;
 pub const textField = widgets.textField;
 pub const separator = widgets.separator;
+pub const glassBox = widgets.glassBox;
+pub const floatBox = widgets.floatBox;
 
 pub const hashId = context.hashId;

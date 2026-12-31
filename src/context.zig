@@ -116,6 +116,26 @@ pub const BoxStyle = struct {
     radius: f32 = 0,
     clip: bool = false,
     shadow: bool = false,
+    /// Frosted glass surface (blurs the backdrop beneath this box).
+    glass: bool = false,
+    /// Blur radius in logical px for glass surfaces.
+    glass_blur: f32 = 12,
+    /// Override the theme glass tint (straight alpha).
+    glass_tint: ?render.Rgba = null,
+    /// Override the theme glass border (straight alpha).
+    glass_border: ?render.Rgba = null,
+    /// Specular highlight strength [0, 1] for glass / glossy surfaces.
+    glass_highlight: f32 = 0.85,
+    /// Top gloss sheen on opaque surfaces (0 disables).
+    gloss: f32 = 0,
+    /// Elevated floating card: layered ambient + contact shadows.
+    float: bool = false,
+    /// Shadow elevation in logical px (defaults to 12 when float is true).
+    elevation: f32 = 0,
+    /// Logical px this box rises on hover (works with float).
+    hover_lift: f32 = 0,
+    /// Optional accent glow on hover.
+    glow: ?Color = null,
 };
 
 pub const PaintCmd = union(enum) {
@@ -123,6 +143,9 @@ pub const PaintCmd = union(enum) {
     border: struct { r: Rect, radius: f32, width: f32, col: Color },
     gradient: struct { r: Rect, radius: f32, top: Color, bottom: Color },
     shadow: struct { r: Rect, radius: f32, blur: f32, oy: f32, col: render.Rgba },
+    glass: struct { r: Rect, radius: f32, blur: f32, tint: render.Rgba, border: render.Rgba, highlight: f32 },
+    sheen: struct { r: Rect, radius: f32, strength: f32 },
+    elevation: struct { r: Rect, radius: f32, amount: f32, col: render.Rgba },
     circle: struct { cx: f32, cy: f32, r: f32, col: render.Rgba },
     line: struct { x0: f32, y0: f32, x1: f32, y1: f32, width: f32, col: render.Rgba },
     text: struct { x: f32, y: f32, s: []const u8, size: f32, col: Color, bold: bool },
@@ -152,6 +175,8 @@ pub const IconKind = enum { play, pause, stop, rewind, loop };
 
 pub const State = struct {
     hovered: bool = false,
+    /// Smoothed hover progress [0, 1] used for glow / lift / sheen.
+    hover_t: f32 = 0,
     pressed: bool = false,
     focused: bool = false,
     clicked: bool = false,
@@ -174,6 +199,8 @@ pub const Node = struct {
     style: BoxStyle = .{},
     rect: Rect = .init(0, 0, 0, 0),
     clip_rect: Rect = .init(0, 0, 0, 0),
+    /// Vertical draw offset from hover lift (children inherit it).
+    visual_offset_y: f32 = 0,
     measured_w: f32 = 0,
     measured_h: f32 = 0,
     parent: ?usize = null,
@@ -267,6 +294,12 @@ pub const Context = struct {
     focus_id: Id = 0,
     next_auto_id: Id = 1,
     time_ms: u64 = 0,
+    last_hover_ms: u64 = 0,
+    hover_step: f32 = 0.233,
+    /// Reusable scratch for CPU blur (2 * canvas pixels, allocated lazily).
+    blur_scratch: std.ArrayListUnmanaged(u32) = .empty,
+    /// Per-node smoothed hover state, retained across frames by build order.
+    node_hover: std.ArrayListUnmanaged(f32) = .empty,
 
     // clipboard callbacks (default: internal memory clipboard)
     clipboard_get: ?*const fn (*Context) ?[]const u8 = null,
@@ -297,8 +330,30 @@ pub const Context = struct {
         self.internal_clip.deinit(self.alloc);
         self.changed_ids.deinit(self.alloc);
         self.key_events.deinit(self.alloc);
+        self.blur_scratch.deinit(self.alloc);
+        self.node_hover.deinit(self.alloc);
         self.arena.deinit();
         self.fonts.deinit();
+    }
+
+    /// Ensure the blur scratch buffer holds at least 2 * width * height u32.
+    pub fn ensureBlurScratch(self: *Context, width: i32, height: i32) void {
+        const need: usize = @intCast(@as(i64, width) * @as(i64, height) * 2);
+        if (self.blur_scratch.items.len >= need) return;
+        self.blur_scratch.clearRetainingCapacity();
+        self.blur_scratch.appendNTimes(self.alloc, 0, need) catch {};
+    }
+
+    fn hoverDelta(self: *Context) f32 {
+        if (self.time_ms != self.last_hover_ms) {
+            const dt: f32 = if (self.time_ms > self.last_hover_ms)
+                @min(0.05, @as(f32, @floatFromInt(self.time_ms - self.last_hover_ms)) / 1000.0)
+            else
+                1.0 / 60.0;
+            self.last_hover_ms = self.time_ms;
+            self.hover_step = @min(1.0, dt * 14.0);
+        }
+        return self.hover_step;
     }
 
     pub fn setTheme(self: *Context, t: Theme) void {
@@ -542,14 +597,48 @@ pub const Context = struct {
             }
         }
         if (!skip_clear) cnv.clear(self.theme.bg);
-        self.renderNode(cnv, self.root_idx);
-        if (self.overlay_idx) |oi| self.renderNode(cnv, oi);
+        self.ensureBlurScratch(cnv.width, cnv.height);
+        self.updateNodeHover(cnv.width, cnv.height);
+        self.renderNode(cnv, self.root_idx, 0);
+        if (self.overlay_idx) |oi| self.renderNode(cnv, oi, 0);
 
         // clean focus if focused widget disappeared
         if (self.focus_id != 0) {
             if (!self.metas.contains(self.focus_id)) self.focus_id = 0;
         }
         self.key_events.clearRetainingCapacity();
+    }
+
+    /// Determine the topmost floating box under the pointer and animate its lift.
+    fn updateNodeHover(self: *Context, width: i32, height: i32) void {
+        const n = self.nodes.items.len;
+        while (self.node_hover.items.len < n) {
+            self.node_hover.append(self.alloc, 0) catch break;
+        }
+        const hr = self.hoverDelta();
+        const bounds = Rect.init(0, 0, @floatFromInt(width), @floatFromInt(height));
+        var best: ?usize = null;
+        var best_depth: usize = 0;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const node = &self.nodes.items[i];
+            if (!(node.style.float or node.style.hover_lift > 0)) continue;
+            if (!node.clip_rect.intersect(bounds).contains(self.mouse_x, self.mouse_y)) continue;
+            var depth: usize = 0;
+            var p = node.parent;
+            while (p) |pi| : (depth += 1) p = self.nodes.items[pi].parent;
+            if (best == null or depth > best_depth) {
+                best = i;
+                best_depth = depth;
+            }
+        }
+        i = 0;
+        while (i < n) : (i += 1) {
+            const target: f32 = if (best == i) 1.0 else 0.0;
+            self.node_hover.items[i] += (target - self.node_hover.items[i]) * hr;
+            const lift = self.nodes.items[i].style.hover_lift;
+            self.nodes.items[i].visual_offset_y = if (lift > 0) -self.s(lift) * self.node_hover.items[i] else 0;
+        }
     }
 
     // ================= Flex layout =================
@@ -940,6 +1029,7 @@ pub const Context = struct {
         }
 
         // update per-widget flags
+        const hr = self.hoverDelta();
         var it = self.metas.iterator();
         while (it.next()) |entry| {
             const m = entry.value_ptr.*;
@@ -948,6 +1038,8 @@ pub const Context = struct {
                 d.hovered = m.enabled and r.contains(self.mouse_x, self.mouse_y);
                 d.pressed = m.enabled and self.mouse_down and self.active_id == entry.key_ptr.*;
                 d.focused = m.enabled and self.focus_id == entry.key_ptr.*;
+                const target: f32 = if (d.hovered) 1.0 else 0.0;
+                d.hover_t += (target - d.hover_t) * hr;
             }
         }
         for (self.changed_ids.items) |cid| {
@@ -1177,22 +1269,51 @@ pub const Context = struct {
 
     // ================= render =================
 
-    fn renderNode(self: *Context, cnv: *Canvas, idx: usize) void {
+    fn renderNode(self: *Context, cnv: *Canvas, idx: usize, oy: f32) void {
         const node = &self.nodes.items[idx];
+        const total_oy = oy + node.visual_offset_y;
         const old_clip = cnv.clip;
-        if (node.style.shadow) {
-            cnv.dropShadow(node.rect, self.s(node.style.radius), self.s(18), self.s(6), render.withAlpha(0x000000, 0.35));
+        const st = node.style;
+        const radius = self.s(st.radius);
+        var r = node.rect;
+        r.y += total_oy;
+        const elev = self.s(if (st.elevation > 0) st.elevation else 12);
+        if (st.glass) {
+            if (st.float or st.elevation > 0 or st.shadow) {
+                cnv.elevatedShadow(r, radius, elev, self.theme.shadow);
+            }
+            cnv.frostedGlass(
+                r, radius, self.s(st.glass_blur),
+                st.glass_tint orelse self.theme.glass_tint,
+                st.glass_border orelse self.theme.glass_border,
+                st.glass_highlight, self.blur_scratch.items,
+            );
+        } else {
+            if (st.float or st.elevation > 0) {
+                cnv.elevatedShadow(r, radius, elev, self.theme.shadow);
+            } else if (st.shadow) {
+                cnv.dropShadow(r, radius, self.s(18), self.s(6), render.withAlpha(0x000000, 0.35));
+            }
+            if (st.bg) |bg| cnv.fillRoundRect(r, radius, bg);
+            if (st.gloss > 0) cnv.glossSheen(r, radius, st.gloss);
+            if (st.border) |bc| {
+                cnv.strokeRoundRect(r, radius, self.s(st.border_width), render.withAlpha(bc, 1.0));
+            }
         }
-        if (node.style.bg) |bg| cnv.fillRoundRect(node.rect, self.s(node.style.radius), bg);
-        if (node.style.border) |bc| {
-            cnv.strokeRoundRect(node.rect, self.s(node.style.radius), self.s(node.style.border_width), render.withAlpha(bc, 1.0));
+        const hov = if (idx < self.node_hover.items.len) self.node_hover.items[idx] else 0;
+        if (st.glow) |gc| {
+            if (hov > 0.01) {
+                cnv.strokeRoundRect(r.inset(-self.s(1), -self.s(1)), radius + self.s(1), self.s(1.5), render.withAlpha(gc, hov * 0.6));
+            }
         }
-        cnv.setClip(node.clip_rect.intersect(old_clip));
-        for (node.cmds.items) |cmd| self.execCmd(cnv, cmd, node.rect);
-        if (node.visual) |v| self.paintVisual(cnv, v, node);
+        var clip = node.clip_rect;
+        clip.y += total_oy;
+        cnv.setClip(clip.intersect(old_clip));
+        for (node.cmds.items) |cmd| self.execCmd(cnv, cmd, r);
+        if (node.visual) |v| self.paintVisual(cnv, v, node, total_oy);
         var c = node.first_child;
         while (c) |ci| : (c = self.nodes.items[ci].next_sibling) {
-            self.renderNode(cnv, ci);
+            self.renderNode(cnv, ci, total_oy);
         }
         cnv.setClip(old_clip);
     }
@@ -1203,6 +1324,9 @@ pub const Context = struct {
             .border => |c| cnv.strokeRoundRect(c.r, c.radius, c.width, render.withAlpha(c.col, 1.0)),
             .gradient => |c| cnv.fillLinearGradient(c.r, c.radius, c.top, c.bottom),
             .shadow => |c| cnv.dropShadow(c.r, c.radius, c.blur, c.oy, c.col),
+            .glass => |c| cnv.frostedGlass(c.r, c.radius, c.blur, c.tint, c.border, c.highlight, self.blur_scratch.items),
+            .sheen => |c| cnv.glossSheen(c.r, c.radius, c.strength),
+            .elevation => |c| cnv.elevatedShadow(c.r, c.radius, c.amount, c.col),
             .circle => |c| cnv.fillCircle(c.cx, c.cy, c.r, c.col),
             .line => |c| cnv.strokeLine(c.x0, c.y0, c.x1, c.y1, c.width, c.col),
             .text => |c| _ = self.fonts.draw(cnv, c.x, c.y, c.s, c.size, c.col, c.bold),
@@ -1211,14 +1335,16 @@ pub const Context = struct {
         }
     }
 
-    fn paintVisual(self: *Context, cnv: *Canvas, v: WidgetVisual, node: *const Node) void {
+    fn paintVisual(self: *Context, cnv: *Canvas, v: WidgetVisual, node: *const Node, oy: f32) void {
         const t = self.theme;
-        const r = node.rect;
+        var r = node.rect;
+        r.y += oy;
         const sc = self.scale;
         switch (v) {
             .button => |b| {
                 var bg: ?Color = null;
                 var fg: Color = t.text_secondary;
+                var glow: ?Color = null;
                 switch (b.kind) {
                     .normal => {
                         if (!b.enabled) {
@@ -1226,31 +1352,56 @@ pub const Context = struct {
                         } else if (b.wd.pressed) {
                             bg = render.mixColor(t.bg, t.accent, 0.24);
                             fg = t.text;
-                        } else if (b.wd.hovered) {
-                            bg = render.mixColor(t.bg, t.accent, 0.14);
-                            fg = t.text;
+                        } else if (b.wd.hover_t > 0.005) {
+                            const ht = b.wd.hover_t;
+                            bg = render.mixColor(t.bg, t.accent, 0.04 + 0.14 * ht);
+                            fg = render.mixColor(t.text_secondary, t.text, ht);
+                            glow = t.accent;
                         }
                     },
                     .accent => {
                         bg = if (!b.enabled) render.mixColor(t.bg, t.accent, 0.2) else if (b.wd.pressed) t.accent_pressed else if (b.wd.hovered) t.accent_hover else t.accent;
                         fg = 0xffffff;
+                        glow = t.accent_hover;
                     },
                     .danger => {
                         bg = t.danger;
                         fg = 0xffffff;
                         if (b.wd.pressed) fg = 0xf0f0f0;
+                        glow = t.danger;
                     },
                     .ghost => {
-                        if (b.wd.hovered and b.enabled) bg = render.mixColor(t.bg, t.accent, 0.12);
-                        fg = if (b.wd.hovered and b.enabled) t.text else t.text_secondary;
+                        if (b.enabled and b.wd.hover_t > 0.005) bg = render.mixColor(t.bg, t.accent, 0.14 * b.wd.hover_t);
+                        fg = if (b.wd.hover_t > 0.5 and b.enabled) t.text else t.text_secondary;
+                        glow = t.accent;
                     },
                 }
-                if (bg) |c| cnv.fillRoundRect(r, self.s(t.radius_sm), c);
-                _ = self.fonts.drawCentered(cnv, r, b.label, self.s(t.font_md), fg, b.kind == .accent);
+                const ht = if (b.enabled) b.wd.hover_t else 0;
+                const rad = self.s(t.radius_sm);
+                var br = r;
+                br.y -= self.s(2.0) * ht;
+                if (ht > 0.005 and !b.wd.pressed) {
+                    cnv.elevatedShadow(br, rad, self.s(2 + 6 * ht), render.withAlpha(glow orelse t.accent, 0.22 * ht));
+                }
+                if (bg) |c| {
+                    cnv.fillRoundRect(br, rad, c);
+                    cnv.glossSheen(br, rad, 0.22 + 0.48 * ht);
+                } else if (ht > 0.005) {
+                    cnv.blendRoundRect(br, rad, render.withAlpha(0xffffff, 0.035 * ht));
+                }
+                const bcol = if (b.wd.pressed) t.accent else if (ht > 0.005) render.mixColor(t.border, glow orelse t.accent, 0.55 * ht) else t.border;
+                cnv.strokeRoundRect(br, rad, 1.0, render.withAlpha(bcol, 0.55 + 0.45 * ht));
+                if (glow) |gc| {
+                    if (ht > 0.005) {
+                        cnv.strokeRoundRect(br.inset(-self.s(0.75), -self.s(0.75)), rad + self.s(0.75), self.s(1.2), render.withAlpha(gc, 0.42 * ht));
+                    }
+                }
+                _ = self.fonts.drawCentered(cnv, br, b.label, self.s(t.font_md), fg, b.kind == .accent);
             },
             .icon_button => |ib| {
                 var bg: Color = 0x242e42; // dark-gray secondary control
                 var fg: Color = 0xdbe4f7;
+                var glow: Color = t.accent_hover;
                 switch (ib.kind) {
                     .accent => {
                         bg = if (ib.wd.pressed) t.accent_pressed else if (ib.wd.hovered) t.accent_hover else t.accent;
@@ -1258,13 +1409,26 @@ pub const Context = struct {
                     },
                     .normal => {
                         if (ib.wd.pressed) bg = 0x303d58 else if (ib.wd.hovered) bg = 0x2c3850;
+                        glow = t.accent;
                     },
-                    .danger => { bg = t.danger; fg = 0xffffff; },
-                    .ghost => { bg = if (ib.wd.hovered) 0x242e42 else 0x1b2334; },
+                    .danger => { bg = t.danger; fg = 0xffffff; glow = t.danger; },
+                    .ghost => { bg = if (ib.wd.hovered) 0x242e42 else 0x1b2334; glow = t.accent; },
                 }
-                cnv.fillRoundRect(r, self.s(t.radius_sm), bg);
-                const cx = r.centerX();
-                const cy = r.centerY();
+                const ht = ib.wd.hover_t;
+                const rad = self.s(t.radius_sm);
+                var ir = r;
+                ir.y -= self.s(2.5) * ht;
+                if (ht > 0.005 and !ib.wd.pressed) {
+                    cnv.elevatedShadow(ir, rad, self.s(3 + 7 * ht), render.withAlpha(glow, 0.24 * ht));
+                }
+                cnv.fillRoundRect(ir, rad, bg);
+                cnv.glossSheen(ir, rad, 0.28 + 0.55 * ht);
+                cnv.strokeRoundRect(ir, rad, 1.0, render.withAlpha(render.mixColor(t.border_strong, glow, 0.4 * ht), 0.4 + 0.5 * ht));
+                if (ht > 0.005) {
+                    cnv.strokeRoundRect(ir.inset(-self.s(0.75), -self.s(0.75)), rad + self.s(0.75), self.s(1.2), render.withAlpha(glow, 0.4 * ht));
+                }
+                const cx = ir.centerX();
+                const cy = ir.centerY();
                 const u = self.s(1.0);
                 switch (ib.icon) {
                     .play => {
@@ -1311,10 +1475,14 @@ pub const Context = struct {
                 const py = r.y + (r.h - pill_h) * 0.5;
                 const pill_r = Rect.init(px, py, pill_w, pill_h);
                 const on = tg.value;
-                const bg: Color = if (!on) t.border_strong else if (tg.wd.hovered) t.accent_hover else t.accent;
+                const ht = tg.wd.hover_t;
+                const bg: Color = if (!on) render.mixColor(t.border_strong, t.accent, 0.22 * ht) else if (tg.wd.hovered) t.accent_hover else t.accent;
+                if (ht > 0.005) cnv.dropShadow(pill_r, pill_h * 0.5, self.s(4 + 4 * ht), self.s(1), render.withAlpha(if (on) t.accent else 0x000000, 0.28 * ht));
                 cnv.fillRoundRect(pill_r, pill_h * 0.5, bg);
+                cnv.glossSheen(pill_r, pill_h * 0.5, 0.45 + 0.45 * ht);
                 const knob_r = pill_h - self.s(4);
                 const kx = if (on) px + pill_w - knob_r - self.s(2) else px + self.s(2);
+                cnv.dropShadow(Rect.init(kx, py + self.s(2), knob_r, knob_r), knob_r * 0.5, self.s(2.5), self.s(1), render.withAlpha(0x000000, 0.45));
                 cnv.fillCircle(kx + knob_r * 0.5, py + pill_h * 0.5, knob_r * 0.5, render.withAlpha(0xffffff, 1.0));
                 if (tg.label.len > 0) {
                     _ = self.fonts.draw(cnv, px + pill_w + self.s(8), r.y + (r.h - self.fonts.lineHeight(self.s(t.font_md), false)) * 0.5, tg.label, self.s(t.font_md), t.text, false);
@@ -1326,8 +1494,11 @@ pub const Context = struct {
                 const by = r.y + (r.h - box) * 0.5;
                 const br = Rect.init(bx, by, box, box);
                 const rad = self.s(4);
+                const ht = cb.wd.hover_t;
+                if (ht > 0.005) cnv.elevatedShadow(br, rad, self.s(2 + 4 * ht), render.withAlpha(t.accent, 0.26 * ht));
                 cnv.fillRoundRect(br, rad, if (cb.value) t.accent else t.field);
-                cnv.strokeRoundRect(br, rad, 1.2, render.withAlpha(if (cb.value) t.accent else t.border_strong, 1.0));
+                cnv.glossSheen(br, rad, 0.25 + 0.4 * ht);
+                cnv.strokeRoundRect(br, rad, 1.2, render.withAlpha(render.mixColor(if (cb.value) t.accent else t.border_strong, t.accent, 0.4 * ht), 0.8 + 0.2 * ht));
                 if (cb.value) {
                     const cx = br.centerX();
                     const cy = br.centerY();
@@ -1357,21 +1528,31 @@ pub const Context = struct {
                 const track_h = self.s(4);
                 const ty = top_y + self.s(7) - track_h * 0.5;
                 const track = Rect.init(r.x + inset, ty, r.w - inset * 2, track_h);
-                cnv.fillRoundRect(track, track_h * 0.5, 0x232d42);
+                cnv.fillRoundRect(track, track_h * 0.5, t.field);
+                cnv.strokeRoundRect(track, track_h * 0.5, 1.0, render.withAlpha(t.border, 0.6));
                 const ratio: f32 = if (sl.max > sl.min) std.math.clamp((sl.value - sl.min) / (sl.max - sl.min), 0, 1) else 0;
                 const fill_w = (r.w - inset * 2) * ratio;
-                if (fill_w > 1) cnv.fillRoundRect(Rect.init(r.x + inset, ty, fill_w, track_h), track_h * 0.5, t.accent);
+                if (fill_w > 1) {
+                    const fill = Rect.init(r.x + inset, ty, fill_w, track_h);
+                    cnv.fillRoundRect(fill, track_h * 0.5, t.accent);
+                    cnv.blendLinearGradient(fill, track_h * 0.5, render.withAlpha(0xffffff, 0.25), render.withAlpha(0xffffff, 0));
+                }
                 const knob_x = r.x + inset + fill_w;
-                const knob_r = self.s(if (sl.wd.hovered or sl.wd.pressed) 7.5 else 6);
+                const ht = sl.wd.hover_t;
+                const knob_r = self.s(6 + 1.5 * ht);
+                cnv.dropShadow(Rect.init(knob_x - knob_r, ty + track_h * 0.5 - knob_r, knob_r * 2, knob_r * 2), knob_r, self.s(3 + 3 * ht), self.s(1.2), render.withAlpha(if (sl.wd.hovered) t.accent else 0x000000, 0.4));
                 cnv.fillCircle(knob_x, ty + track_h * 0.5, knob_r, render.withAlpha(if (sl.wd.pressed) t.accent_hover else 0xffffff, 1));
             },
             .text_field => |tf| {
                 const rad = self.s(t.radius_sm);
                 cnv.fillRoundRect(r, rad, t.field);
-                const bcol: Color = if (tf.wd.focused) t.accent else if (tf.wd.hovered) t.border_strong else t.border;
+                cnv.glossSheen(r, rad, 0.18 + 0.22 * tf.wd.hover_t);
+                const bcol: Color = if (tf.wd.focused) t.accent else if (tf.wd.hovered) render.mixColor(t.border_strong, t.accent, 0.45) else t.border;
                 cnv.strokeRoundRect(r, rad, if (tf.wd.focused) 1.6 else 1.0, render.withAlpha(bcol, 1.0));
                 if (tf.wd.focused) {
-                    cnv.strokeRoundRect(r.inset(-self.s(2), -self.s(2)), rad + self.s(2), 1, render.withAlpha(t.accent, 0.25));
+                    cnv.strokeRoundRect(r.inset(-self.s(2), -self.s(2)), rad + self.s(2), 1, render.withAlpha(t.accent, 0.28));
+                } else if (tf.wd.hover_t > 0.005) {
+                    cnv.strokeRoundRect(r.inset(-self.s(1), -self.s(1)), rad + self.s(1), 1, render.withAlpha(t.accent, 0.22 * tf.wd.hover_t));
                 }
                 const pad = self.s(9);
                 const inner_r = Rect.init(r.x + pad, r.y, @max(0, r.w - pad * 2), r.h);
@@ -1416,7 +1597,11 @@ pub const Context = struct {
                 const bar = Rect.init(r.x, by, r.w, bar_h);
                 cnv.fillRoundRect(bar, bar_h * 0.5, t.border);
                 const ratio = if (pg.max > 0) std.math.clamp(pg.value / pg.max, 0, 1) else 0;
-                if (ratio > 0) cnv.fillRoundRect(Rect.init(r.x, by, r.w * ratio, bar_h), bar_h * 0.5, t.accent);
+                if (ratio > 0) {
+                    const fill = Rect.init(r.x, by, r.w * ratio, bar_h);
+                    cnv.fillRoundRect(fill, bar_h * 0.5, t.accent);
+                    cnv.blendLinearGradient(fill, bar_h * 0.5, render.withAlpha(0xffffff, 0.32), render.withAlpha(0xffffff, 0));
+                }
             },
             .separator => |sp| {
                 if (sp.vertical) {

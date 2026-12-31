@@ -20,6 +20,12 @@ pub const Theme = struct {
     text_secondary: Color,
     text_muted: Color,
 
+    // frosted glass / elevation tokens
+    glass_tint: render.Rgba,
+    glass_border: render.Rgba,
+    glass_highlight: f32 = 0.85,
+    shadow: render.Rgba,
+
     // semantic colors
     accent: Color,
     accent_hover: Color,
@@ -61,6 +67,10 @@ pub const Theme = struct {
             .success = rgb(0x35, 0xd6, 0xbb),
             .danger = rgb(0xfa, 0x63, 0x7b),
             .warning = rgb(0xf5, 0xad, 0x55),
+            .glass_tint = render.rgba(0x1b, 0x23, 0x38, 0x99),
+            .glass_border = render.rgba(0xa8, 0xbe, 0xff, 0x4d),
+            .glass_highlight = 0.9,
+            .shadow = render.rgba(0x02, 0x04, 0x0c, 0xb0),
         };
     }
 
@@ -85,6 +95,10 @@ pub const Theme = struct {
             .radius_sm = 6,
             .radius_md = 8,
             .radius_lg = 12,
+            .glass_tint = render.rgba(0xff, 0xff, 0xff, 0xa8),
+            .glass_border = render.rgba(0xff, 0xff, 0xff, 0xb0),
+            .glass_highlight = 1.0,
+            .shadow = render.rgba(0x1a, 0x24, 0x45, 0x54),
         };
     }
 };

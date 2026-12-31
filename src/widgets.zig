@@ -211,3 +211,20 @@ pub fn separator(ctx: *Context, vertical: bool) void {
     });
     ctx.attachVisual(node, null, .{ .separator = .{ .vertical = vertical } });
 }
+
+/// Begin a frosted-glass container: blurs the backdrop underneath and adds
+/// a translucent tint, specular gloss and luminous border.
+pub fn glassBox(ctx: *Context, style: BoxStyle) usize {
+    var st = style;
+    st.glass = true;
+    return ctx.beginBox(st);
+}
+
+/// Begin an elevated floating container with layered shadow and hover lift.
+pub fn floatBox(ctx: *Context, style: BoxStyle) usize {
+    var st = style;
+    st.float = true;
+    if (st.elevation <= 0) st.elevation = 12;
+    if (st.hover_lift <= 0) st.hover_lift = 3;
+    return ctx.beginBox(st);
+}

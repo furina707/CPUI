@@ -398,3 +398,76 @@ test "Pure-Zig PNG writer produces valid PNG signature and chunks" {
 
 extern "kernel32" fn DeleteFileW(path: [*:0]const u16) i32;
 
+// ----- 4. Frosted glass / floating / hover tests -----
+
+test "blurBackdrop smooths high-contrast stripes without touching canvas" {
+    var cnv = try cpui.Canvas.init(testing.allocator, 64, 64);
+    defer testing.allocator.free(cnv.px);
+    var x: usize = 0;
+    while (x < 64) : (x += 1) {
+        const col: u32 = if ((x / 4) % 2 == 0) 0xff0000 else 0x0000ff;
+        var y: usize = 0;
+        while (y < 64) : (y += 1) cnv.px[y * 64 + x] = 0xff000000 | col;
+    }
+    const scratch = try testing.allocator.alloc(u32, 64 * 64 * 2);
+    defer testing.allocator.free(scratch);
+    const blurred = cnv.blurBackdrop(cpui.Rect.init(8, 8, 48, 48), 8, scratch);
+    const p = blurred[32 * 64 + 32];
+    try testing.expect(((p >> 16) & 0xff) > 20);
+    try testing.expect((p & 0xff) > 20);
+    try testing.expectEqual(@as(u32, 0xffff0000), cnv.px[32 * 64 + 32]);
+    cnv.frostedGlass(
+        cpui.Rect.init(8, 8, 48, 48), 12, 8,
+        cpui.render.rgba(0x20, 0x28, 0x40, 0x80),
+        cpui.render.withAlpha(0xffffff, 0.38), 0.9, scratch,
+    );
+    try testing.expect((cnv.px[32 * 64 + 32] & 0xff) > 0);
+    try testing.expectEqual(@as(u32, 0xffff0000), cnv.px[2 * 64 + 2]);
+}
+
+test "elevatedShadow and glossSheen add depth and top specular light" {
+    var cnv = try cpui.Canvas.init(testing.allocator, 120, 120);
+    defer testing.allocator.free(cnv.px);
+    cnv.clear(0x808080);
+    const card = cpui.Rect.init(30, 30, 60, 60);
+    cnv.elevatedShadow(card, 8, 12, cpui.render.rgba(0, 0, 0, 0xb0));
+    try testing.expect(((cnv.px[98 * 120 + 60] >> 16) & 0xff) < 0x80);
+    try testing.expectEqual(@as(u32, 0xff808080), cnv.px[2 * 120 + 2]);
+    cnv.fillRoundRect(card, 8, 0x303030);
+    cnv.glossSheen(card, 8, 0.8);
+    try testing.expect(((cnv.px[32 * 120 + 60] >> 16) & 0xff) > 0x30);
+}
+
+test "Glass/float boxes allocate blur scratch and animate hover lift" {
+    var pair = try setupCtx();
+    defer cleanup(&pair);
+    const B = struct {
+        fn build(ctx: *cpui.Context) void {
+            _ = cpui.glassBox(ctx, .{
+                .w = .px(200), .h = .px(120), .pad = .all(10),
+                .glass_blur = 8, .float = true, .elevation = 12, .hover_lift = 4,
+            });
+            _ = cpui.buttonOpts(ctx, 701, "Hover", .normal, true);
+            ctx.closeBox();
+        }
+    };
+    pair.ctx.time_ms = 0;
+    runFrame(&pair.ctx, &pair.cnv, B.build);
+    var br: cpui.Rect = undefined;
+    for (pair.ctx.nodes.items) |n| {
+        if (n.widget_id == 701) br = n.rect;
+    }
+    for (0..8) |_| {
+        pair.ctx.time_ms += 16;
+        pair.ctx.pushEvent(.{ .kind = .mouse_move, .x = br.centerX(), .y = br.centerY() });
+        runFrame(&pair.ctx, &pair.cnv, B.build);
+    }
+    try testing.expect(pair.ctx.stateOf(701).hovered);
+    try testing.expect(pair.ctx.stateOf(701).hover_t > 0.7);
+    var glass_idx: usize = 0;
+    for (pair.ctx.nodes.items, 0..) |n, i| {
+        if (n.style.glass) glass_idx = i;
+    }
+    try testing.expect(pair.ctx.nodes.items[glass_idx].visual_offset_y < -1);
+    try testing.expect(pair.ctx.blur_scratch.items.len >= 400 * 300 * 2);
+}

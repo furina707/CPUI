@@ -48,6 +48,15 @@ pub fn mixColor(a: Color, b: Color, t: f32) Color {
     return rgb(r, g, bl);
 }
 
+/// Extract the 0xRRGGBB color from an Rgba value.
+pub inline fn rgbaColor(c: Rgba) Color {
+    return rgb(c.r, c.g, c.b);
+}
+
+pub inline fn scaleAlpha(c: Rgba, factor: f32) Rgba {
+    return .{ .r = c.r, .g = c.g, .b = c.b, .a = @intFromFloat(@round(std.math.clamp(@as(f32, @floatFromInt(c.a)) / 255.0 * factor, 0, 1) * 255.0)) };
+}
+
 pub const Rect = struct {
     x: f32,
     y: f32,
@@ -408,6 +417,248 @@ pub const Canvas = struct {
                 if (smooth > 0.002) self.writeBlend(x, y, col, smooth);
             }
         }
+    }
+
+    /// Multi-layer elevation shadow: a wide ambient penumbra plus a tight contact
+    /// shadow.
+    pub fn elevatedShadow(self: *Canvas, r: Rect, radius: f32, elevation: f32, col: Rgba) void {
+        if (col.a == 0 or elevation <= 0) return;
+        const e = @min(elevation, 40);
+        self.dropShadow(r, radius, 10 + e * 1.4, 2 + e * 0.65, scaleAlpha(col, 0.45));
+        self.dropShadow(r, radius, 3 + e * 0.35, 0.6 + e * 0.22, scaleAlpha(col, 0.75));
+    }
+
+    /// Vertical alpha gradient inside a rounded rect (specular sheen over an
+    /// already painted surface).
+    pub fn blendLinearGradient(self: *Canvas, r: Rect, radius: f32, top: Rgba, bottom: Rgba) void {
+        if (r.w <= 0 or r.h <= 0 or (top.a == 0 and bottom.a == 0)) return;
+        const bb = Rect.init(r.x - 1, r.y - 1, r.w + 2, r.h + 2).intersect(self.clip)
+            .intersect(Rect.init(0, 0, @floatFromInt(self.width), @floatFromInt(self.height)));
+        const x0: i32 = @intFromFloat(@floor(bb.x));
+        const y0: i32 = @intFromFloat(@floor(bb.y));
+        const x1: i32 = @intFromFloat(@ceil(bb.right()));
+        const y1: i32 = @intFromFloat(@ceil(bb.bottom()));
+        const cx = r.centerX();
+        const cy = r.centerY();
+        const hw = r.w * 0.5;
+        const hh = r.h * 0.5;
+        const rad = @min(radius, @min(hw, hh));
+        const inv_h = if (r.h > 0) 1.0 / r.h else 0;
+        var y = y0;
+        while (y < y1) : (y += 1) {
+            const py = @as(f32, @floatFromInt(y)) + 0.5;
+            const t = std.math.clamp((py - r.y) * inv_h, 0, 1);
+            const c: Rgba = .{
+                .r = @intFromFloat(@as(f32, @floatFromInt(top.r)) * (1 - t) + @as(f32, @floatFromInt(bottom.r)) * t),
+                .g = @intFromFloat(@as(f32, @floatFromInt(top.g)) * (1 - t) + @as(f32, @floatFromInt(bottom.g)) * t),
+                .b = @intFromFloat(@as(f32, @floatFromInt(top.b)) * (1 - t) + @as(f32, @floatFromInt(bottom.b)) * t),
+                .a = @intFromFloat(@as(f32, @floatFromInt(top.a)) * (1 - t) + @as(f32, @floatFromInt(bottom.a)) * t),
+            };
+            if (c.a == 0) continue;
+            var x = x0;
+            while (x < x1) : (x += 1) {
+                const px = @as(f32, @floatFromInt(x)) + 0.5;
+                const cov = roundBoxCoverage(cx, cy, hw, hh, rad, px, py);
+                if (cov > 0) self.writeBlend(x, y, c, cov);
+            }
+        }
+    }
+
+    /// Subtle top gloss + inner light rim for glassy / elevated surfaces.
+    pub fn glossSheen(self: *Canvas, r: Rect, radius: f32, strength: f32) void {
+        if (strength <= 0 or r.w <= 0 or r.h <= 0) return;
+        const s = std.math.clamp(strength, 0, 1);
+        const rad = @min(radius, @min(r.w * 0.5, r.h * 0.5));
+        self.blendLinearGradient(r, rad, withAlpha(0xffffff, s * 0.22), withAlpha(0xffffff, 0));
+        const inner = r.inset(0.75, 0.75);
+        if (inner.w > 2 and inner.h > 2) {
+            self.strokeRoundRect(inner, @max(0, rad - 0.75), 1.0, withAlpha(0xffffff, s * 0.34));
+        }
+    }
+
+    fn boxBlurH(src: []const u32, dst: []u32, w: i32, x0: i32, x1: i32, y0: i32, y1: i32, rad: i32) void {
+        if (rad <= 0 or x0 >= x1 or y0 >= y1) return;
+        const wi: usize = @intCast(w);
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(2 * rad + 1));
+        var y = y0;
+        while (y < y1) : (y += 1) {
+            const row: usize = @as(usize, @intCast(y)) * wi;
+            var sr: f32 = 0;
+            var sg: f32 = 0;
+            var sb: f32 = 0;
+            var k: i32 = -rad;
+            while (k <= rad) : (k += 1) {
+                const sx: usize = @intCast(std.math.clamp(x0 + k, 0, w - 1));
+                const p = src[row + sx];
+                sr += @floatFromInt((p >> 16) & 0xff);
+                sg += @floatFromInt((p >> 8) & 0xff);
+                sb += @floatFromInt(p & 0xff);
+            }
+            var x = x0;
+            while (x < x1) : (x += 1) {
+                const ux: usize = @intCast(x);
+                dst[row + ux] = 0xff000000 | (@as(u32, @intFromFloat(sr * inv)) << 16) |
+                    (@as(u32, @intFromFloat(sg * inv)) << 8) | @as(u32, @intFromFloat(sb * inv));
+                const drop = x - rad;
+                if (drop >= 0) {
+                    const p = src[row + @as(usize, @intCast(drop))];
+                    sr -= @floatFromInt((p >> 16) & 0xff);
+                    sg -= @floatFromInt((p >> 8) & 0xff);
+                    sb -= @floatFromInt(p & 0xff);
+                }
+                const add = x + rad + 1;
+                if (add < w) {
+                    const p = src[row + @as(usize, @intCast(add))];
+                    sr += @floatFromInt((p >> 16) & 0xff);
+                    sg += @floatFromInt((p >> 8) & 0xff);
+                    sb += @floatFromInt(p & 0xff);
+                }
+            }
+        }
+    }
+
+    fn boxBlurV(src: []const u32, dst: []u32, w: i32, h: i32, x0: i32, x1: i32, y0: i32, y1: i32, rad: i32) void {
+        if (rad <= 0 or x0 >= x1 or y0 >= y1) return;
+        const wi: usize = @intCast(w);
+        const inv: f32 = 1.0 / @as(f32, @floatFromInt(2 * rad + 1));
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const ux: usize = @intCast(x);
+            var sr: f32 = 0;
+            var sg: f32 = 0;
+            var sb: f32 = 0;
+            var k: i32 = -rad;
+            while (k <= rad) : (k += 1) {
+                const sy: usize = @intCast(std.math.clamp(y0 + k, 0, h - 1));
+                const p = src[sy * wi + ux];
+                sr += @floatFromInt((p >> 16) & 0xff);
+                sg += @floatFromInt((p >> 8) & 0xff);
+                sb += @floatFromInt(p & 0xff);
+            }
+            var y = y0;
+            while (y < y1) : (y += 1) {
+                const uy: usize = @intCast(y);
+                dst[uy * wi + ux] = 0xff000000 | (@as(u32, @intFromFloat(sr * inv)) << 16) |
+                    (@as(u32, @intFromFloat(sg * inv)) << 8) | @as(u32, @intFromFloat(sb * inv));
+                const drop = y - rad;
+                if (drop >= 0) {
+                    const p = src[@as(usize, @intCast(drop)) * wi + ux];
+                    sr -= @floatFromInt((p >> 16) & 0xff);
+                    sg -= @floatFromInt((p >> 8) & 0xff);
+                    sb -= @floatFromInt(p & 0xff);
+                }
+                const add = y + rad + 1;
+                if (add < h) {
+                    const p = src[@as(usize, @intCast(add)) * wi + ux];
+                    sr += @floatFromInt((p >> 16) & 0xff);
+                    sg += @floatFromInt((p >> 8) & 0xff);
+                    sb += @floatFromInt(p & 0xff);
+                }
+            }
+        }
+    }
+
+    /// Separable two-pass box blur approximating a Gaussian of the backdrop
+    /// around r. scratch holds at least 2 * width * height u32 values and
+    /// returns a buffer indexed like px; falls back to px if too small.
+    pub fn blurBackdrop(self: *Canvas, r: Rect, blur: f32, scratch: []u32) []const u32 {
+        const n: usize = @intCast(@as(i64, self.width) * @as(i64, self.height));
+        if (scratch.len < n * 2) return self.px;
+        const rad: i32 = @intFromFloat(std.math.clamp(blur, 0, 36));
+        const tmp = scratch[0..n];
+        const out = scratch[n .. n * 2];
+        if (rad <= 0 or r.w <= 0 or r.h <= 0) {
+            @memcpy(out, self.px);
+            return out;
+        }
+        const rad2: i32 = @max(1, @divTrunc(rad, 2));
+        const margin: f32 = @as(f32, @floatFromInt(rad + rad2 + 1));
+        const er = Rect.init(r.x - margin, r.y - margin, r.w + margin * 2, r.h + margin * 2)
+            .intersect(Rect.init(0, 0, @floatFromInt(self.width), @floatFromInt(self.height)));
+        const x0: i32 = @intFromFloat(@floor(er.x));
+        const y0: i32 = @intFromFloat(@floor(er.y));
+        const x1: i32 = @intFromFloat(@ceil(er.right()));
+        const y1: i32 = @intFromFloat(@ceil(er.bottom()));
+        if (x1 <= x0 or y1 <= y0) {
+            @memcpy(out, self.px);
+            return out;
+        }
+        Canvas.boxBlurH(self.px, tmp, self.width, x0, x1, y0, y1, rad);
+        Canvas.boxBlurV(tmp, out, self.width, self.height, x0, x1, y0, y1, rad);
+        Canvas.boxBlurH(out, tmp, self.width, x0, x1, y0, y1, rad2);
+        Canvas.boxBlurV(tmp, out, self.width, self.height, x0, x1, y0, y1, rad2);
+        return out;
+    }
+
+    /// Frosted glass surface: blurred backdrop, translucent tint, vertical gloss
+    /// gradient, inner rim highlight and crisp outer border.
+    pub fn frostedGlass(
+        self: *Canvas,
+        r: Rect,
+        radius: f32,
+        blur: f32,
+        tint: Rgba,
+        border: Rgba,
+        highlight: f32,
+        scratch: []u32,
+    ) void {
+        if (r.w <= 0 or r.h <= 0) return;
+        const blurred = self.blurBackdrop(r, blur, scratch);
+        const bb = r.intersect(self.clip).intersect(Rect.init(0, 0, @floatFromInt(self.width), @floatFromInt(self.height)));
+        const x0: i32 = @intFromFloat(@floor(bb.x));
+        const y0: i32 = @intFromFloat(@floor(bb.y));
+        const x1: i32 = @intFromFloat(@ceil(bb.right()));
+        const y1: i32 = @intFromFloat(@ceil(bb.bottom()));
+        if (x1 <= x0 or y1 <= y0) return;
+        const cx = r.centerX();
+        const cy = r.centerY();
+        const hw = r.w * 0.5;
+        const hh = r.h * 0.5;
+        const rad = @min(radius, @min(hw, hh));
+        const ta: f32 = @as(f32, @floatFromInt(tint.a)) / 255.0;
+        const inv_ta = 1.0 - ta;
+        const inv_h = if (r.h > 0) 1.0 / r.h else 0;
+        const hi = std.math.clamp(highlight, 0, 1);
+        const wi: usize = @intCast(self.width);
+        var y = y0;
+        while (y < y1) : (y += 1) {
+            const py = @as(f32, @floatFromInt(y)) + 0.5;
+            const v = std.math.clamp((py - r.y) * inv_h, 0, 1);
+            const top_sheen = hi * 0.26 * (1 - v) * (1 - v);
+            const bottom_sheen = hi * 0.06 * v * v;
+            var x = x0;
+            while (x < x1) : (x += 1) {
+                const px = @as(f32, @floatFromInt(x)) + 0.5;
+                const cov = roundBoxCoverage(cx, cy, hw, hh, rad, px, py);
+                if (cov <= 0) continue;
+                const idx: usize = @as(usize, @intCast(y)) * wi + @as(usize, @intCast(x));
+                const src = blurred[idx];
+                const sr: f32 = @floatFromInt((src >> 16) & 0xff);
+                const sg: f32 = @floatFromInt((src >> 8) & 0xff);
+                const sb: f32 = @floatFromInt(src & 0xff);
+                var cr = @as(f32, @floatFromInt(tint.r)) * ta + sr * inv_ta;
+                var cg = @as(f32, @floatFromInt(tint.g)) * ta + sg * inv_ta;
+                var cb = @as(f32, @floatFromInt(tint.b)) * ta + sb * inv_ta;
+                const qx = @abs(px - cx) - (hw - rad);
+                const qy = @abs(py - cy) - (hh - rad);
+                const mx = @max(qx, 0);
+                const my = @max(qy, 0);
+                const dist = @sqrt(mx * mx + my * my) + @min(@max(qx, qy), 0) - rad;
+                const rim_falloff = std.math.clamp(1.0 - @abs(dist + 1.0) / 1.6, 0, 1);
+                const rim_dir: f32 = if (py < cy and px < cx + hw * 0.5) 1.0 else 0.32;
+                const sheen = std.math.clamp(top_sheen + bottom_sheen + hi * 0.30 * rim_falloff * rim_dir, 0, 0.55);
+                cr += (255.0 - cr) * sheen;
+                cg += (255.0 - cg) * sheen;
+                cb += (255.0 - cb) * sheen;
+                self.writeBlend(x, y, .{
+                    .r = @intFromFloat(cr),
+                    .g = @intFromFloat(cg),
+                    .b = @intFromFloat(cb),
+                    .a = 255,
+                }, cov);
+            }
+        }
+        if (border.a > 0) self.strokeRoundRect(r, rad, 1.0, border);
     }
 
     pub fn fillCircle(self: *Canvas, cx: f32, cy: f32, r: f32, col: Rgba) void {

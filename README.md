@@ -10,7 +10,8 @@
 运行 `zig build demo` 可重新生成这两张预览图。
 
 ## 特性
-- 软件光栅化：抗锯齿圆角矩形、渐变、阴影、圆形、线条、文本（含中文/数字字体）、PNG 导出
+- 软件光栅化：抗锯齿圆角矩形、渐变、多层悬浮阴影、高斯近似磨砂模糊、玻璃高光、圆形、线条、文本（含中文/数字字体）、PNG 导出
+- 磨砂玻璃与悬浮：可配置模糊半径/着色/内描边/光泽的玻璃面板，悬停平滑上浮与辉光反馈
 - Flex 布局（行/列、grow/fit/px、padding/gap/align）、嵌套裁剪栈
 - 完整输入路由：鼠标、滚轮、右键、键盘、焦点、剪贴板（Win32 系统剪贴板）
 - 控件：按钮、开关、复选框、滑块、文本输入框、自定义绘制区域
@@ -47,6 +48,21 @@ const exe_mod = b.createModule(.{
 });
 ```
 代码中 `@import("cpui")` 即可使用 `Context`、`Canvas`、`widgets`、`win32.runWithPaint` 等。
+
+### 磨砂 / 玻璃 / 悬浮
+```zig
+// 磨砂玻璃悬浮卡片：模糊背景 + 半透明着色 + 高光内描边 + 多层柔和阴影
+_ = cpui.glassBox(ctx, .{
+    .w = .grow(), .h = .px(160), .pad = .all(18),
+    .radius = 16, .glass_blur = 16, .glass_highlight = 0.95,
+    .float = true, .elevation = 18, .hover_lift = 3, .glow = 0x9d75ff,
+});
+cpui.label(ctx, "玻璃面板", 15, 0xffffff, true);
+ctx.closeBox();
+```
+也可直接在 `BoxStyle` 中设置 `glass / glass_blur / glass_tint / glass_border / gloss / float / elevation / hover_lift / glow`，
+或在 `Canvas` 层调用 `blurBackdrop`、`frostedGlass`、`blendLinearGradient`、`glossSheen`、`elevatedShadow`。
+所有控件（按钮、图标按钮、开关、复选框、滑块、输入框）均带平滑悬浮进度 `State.hover_t`，驱动上浮、辉光与顶部高光。
 
 最小示例：
 ```zig
