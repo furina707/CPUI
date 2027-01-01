@@ -562,3 +562,65 @@ test "HiDPI scale doubles physical layout dimensions" {
     try testing.expectApproxEqAbs(100, pair.ctx.nodes.items[outer].rect.w, 0.01);
     try testing.expectApproxEqAbs(40, pair.ctx.nodes.items[outer].rect.h, 0.01);
 }
+
+// ----- 9. Programmatic font builder -----
+
+test "FontBuilder produces a TTF that CPUI parses, maps and rasterizes" {
+    const alloc = testing.allocator;
+    var fb = cpui.FontBuilder.init(alloc);
+    defer fb.deinit();
+
+    // 'A' as a simple triangle, 'B' as a box, space left undefined.
+    const tri = [_]cpui.font_builder.Point{
+        .{ .x = 50, .y = 0 },
+        .{ .x = 500, .y = 0 },
+        .{ .x = 275, .y = 700 },
+    };
+    const tri_contours = [_][]const cpui.font_builder.Point{&tri};
+    try fb.addGlyph('A', 600, &tri_contours);
+    try fb.addBoxGlyph('B', 600, 50, 0, 500, 700);
+
+    const bytes = try fb.fontBytes();
+    errdefer alloc.free(bytes); // on success, TrueTypeFont owns the buffer
+    try testing.expect(std.mem.eql(u8, bytes[0..4], "\x00\x01\x00\x00"));
+
+    var font = try text_mod.TrueTypeFont.parse(alloc, bytes);
+    defer font.deinit(alloc);
+    try testing.expectEqual(@as(f32, 1000), font.units_per_em);
+    try testing.expectEqual(@as(u16, 3), font.num_glyphs); // .notdef + A + B
+    try testing.expectEqual(@as(u16, 1), font.glyphIndex('A'));
+    try testing.expectEqual(@as(u16, 2), font.glyphIndex('B'));
+    try testing.expectEqual(@as(u16, 0), font.glyphIndex('C'));
+    try testing.expectEqual(@as(f32, 600), font.advanceUnits(1));
+
+    const r = (try font.rasterize(alloc, 1, 32.0)).?;
+    defer alloc.free(r.bitmap);
+    try testing.expect(r.w > 0 and r.h > 0);
+    var covered: usize = 0;
+    for (r.bitmap) |a| {
+        if (a > 0) covered += 1;
+    }
+    try testing.expect(covered > 20);
+}
+
+test "Text.setFontBytes installs a programmatic font for UI rendering" {
+    const alloc = testing.allocator;
+    var fb = cpui.FontBuilder.init(alloc);
+    defer fb.deinit();
+    try fb.addBoxGlyph('X', 700, 50, 0, 600, 700);
+    const bytes = try fb.fontBytes();
+
+    var pair = try setupCtx();
+    defer cleanup(&pair);
+    try pair.ctx.fonts.setFontBytes(alloc, .primary, bytes);
+    pair.ctx.invalidate();
+
+    var cnv = try cpui.Canvas.init(alloc, 120, 60);
+    defer alloc.free(cnv.px);
+    _ = pair.ctx.fonts.draw(&cnv, 10, 10, "XX", 24, 0x000000, false);
+    var dark: usize = 0;
+    for (cnv.px) |p| {
+        if ((p & 0xff) < 0x80) dark += 1;
+    }
+    try testing.expect(dark > 20);
+}

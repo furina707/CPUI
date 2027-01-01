@@ -2,6 +2,8 @@
 //! No C code, no libc, no GPU required.
 pub const render = @import("render.zig");
 pub const text = @import("text.zig");
+pub const font_builder = @import("font_builder.zig");
+pub const FontBuilder = font_builder.FontBuilder;
 pub const theme = @import("theme.zig");
 pub const context = @import("context.zig");
 pub const widgets = @import("widgets.zig");

@@ -123,6 +123,23 @@ pub const Text = struct {
         };
     }
 
+    pub const FaceSlot = enum { primary, cjk, bold, mono };
+
+    /// Replace one face with an in-memory TrueType font (e.g. built by
+    /// `font_builder.FontBuilder.fontBytes`). On success `Text` takes ownership
+    /// of `bytes` and frees it in `deinit`; on failure `bytes` is freed here.
+    pub fn setFontBytes(self: *Text, alloc: std.mem.Allocator, slot: FaceSlot, bytes: []u8) !void {
+        errdefer alloc.free(bytes);
+        const face = switch (slot) {
+            .primary => &self.primary,
+            .cjk => &self.cjk,
+            .bold => &self.bold,
+            .mono => &self.mono,
+        };
+        face.deinit(alloc);
+        face.* = .{ .font = try TrueTypeFont.parse(alloc, bytes), .loaded = true };
+    }
+
     pub fn deinit(self: *Text) void {
         self.primary.deinit(self.alloc);
         self.cjk.deinit(self.alloc);

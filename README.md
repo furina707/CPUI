@@ -140,6 +140,35 @@ ctx.closeBox();
 
 `Theme` 提供全套设计令牌（表面、边框、文本、玻璃着色、阴影、强调色、圆角、字号、控件尺寸），通过 `ctx.setTheme(...)` 整体替换；单个表面可用 `glass_tint` / `bg` 覆盖。
 
+## 制作字体
+
+不需要外部字体文件也能造字：`FontBuilder` 用代码定义字形轮廓，生成的 TTF 数据既可直接安装到 `Context` 渲染，也能写成标准 `.ttf` 文件供其他程序使用。
+
+```zig
+const fb = cpui.FontBuilder.init(alloc);
+defer fb.deinit();
+
+// 字形轮廓以字体单位表示（y 轴向上，基线为 0）。
+// 连续 on_curve 点连成直线；on_curve = false 为二次贝塞尔控制点。
+const outline = [_]cpui.font_builder.Point{
+    .{ .x = 50, .y = 0 },
+    .{ .x = 500, .y = 0 },
+    .{ .x = 275, .y = 700 },
+};
+const contours = [_][]const cpui.font_builder.Point{&outline};
+try fb.addGlyph('A', 600, &contours);
+try fb.addBoxGlyph('B', 600, 50, 0, 500, 700); // 矩形快捷方法
+
+// 直接装进 UI（primary / cjk / bold / mono 四个字面均可替换）
+const bytes = try fb.fontBytes();
+try ctx.fonts.setFontBytes(alloc, .primary, bytes);
+
+// 或导出标准 TrueType 文件
+try fb.writeTtf("myfont.ttf");
+```
+
+`units_per_em`、`ascent`、`descent`、`line_gap` 可在构建前直接改 `FontBuilder` 的字段调整度量；`toFont()` 返回一个可直接 `rasterize` 的 `TrueTypeFont`。导出的是标准 TrueType（cmap format 4 + glyf/loca/hmtx/head/hhea/maxp/name/post），可被 FreeType 等外部光栅器加载。
+
 ## 高清化 / 超采样
 
 - 窗口宿主已启用 `PER_MONITOR_AWARE_V2`，默认按真实 DPI 物理像素渲染；调用 `cpui.win32.runHd(..., 2, hook)` 可开启 2× 超采样（SSAA），离屏渲染后经盒式滤波降采样到物理像素，文字与圆角边缘更锐利。
