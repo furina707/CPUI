@@ -2,6 +2,7 @@
 //! with multi-font fallback (Latin -> CJK). Zero C, zero libc.
 const std = @import("std");
 const render = @import("render.zig");
+const perf = @import("perf.zig");
 
 const Face = struct {
     font: TrueTypeFont = undefined,
@@ -32,6 +33,7 @@ const Face = struct {
     }
 
     fn glyphFor(self: *Face, alloc: std.mem.Allocator, cp: u21, px_tenths: u16) *CachedGlyph {
+        perf.countGlyph(1);
         const key: u64 = (@as(u64, px_tenths) << 32) | @as(u64, cp);
         const gop = self.cache.getOrPut(alloc, key) catch @panic("OOM");
         if (gop.found_existing) return gop.value_ptr;
@@ -85,25 +87,39 @@ pub const Text = struct {
     bold: Face,
     mono: Face,
 
+    /// Font file candidates per face; the first one that loads wins.
+    pub const Paths = struct {
+        primary: []const []const u8 = &.{
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+        },
+        cjk: []const []const u8 = &.{
+            "C:\\Windows\\Fonts\\msyh.ttc",
+            "C:\\Windows\\Fonts\\msyh.ttf",
+        },
+        bold: []const []const u8 = &.{
+            "C:\\Windows\\Fonts\\segoeuib.ttf",
+            "C:\\Windows\\Fonts\\msyhbd.ttc",
+        },
+        mono: []const []const u8 = &.{
+            "C:\\Windows\\Fonts\\consola.ttf",
+            "C:\\Windows\\Fonts\\lucon.ttf",
+        },
+    };
+
     pub fn init(alloc: std.mem.Allocator) Text {
+        return initWith(alloc, .{});
+    }
+
+    /// Same engine with caller-chosen faces: a PDF reader wants the document's
+    /// own serif look, while the UI keeps its UI sans.
+    pub fn initWith(alloc: std.mem.Allocator, p: Paths) Text {
         return .{
             .alloc = alloc,
-            .primary = Face.load(alloc, &.{
-                "C:\\Windows\\Fonts\\segoeui.ttf",
-                "C:\\Windows\\Fonts\\arial.ttf",
-            }),
-            .cjk = Face.load(alloc, &.{
-                "C:\\Windows\\Fonts\\msyh.ttc",
-                "C:\\Windows\\Fonts\\msyh.ttf",
-            }),
-            .bold = Face.load(alloc, &.{
-                "C:\\Windows\\Fonts\\segoeuib.ttf",
-                "C:\\Windows\\Fonts\\msyhbd.ttc",
-            }),
-            .mono = Face.load(alloc, &.{
-                "C:\\Windows\\Fonts\\consola.ttf",
-                "C:\\Windows\\Fonts\\lucon.ttf",
-            }),
+            .primary = Face.load(alloc, p.primary),
+            .cjk = Face.load(alloc, p.cjk),
+            .bold = Face.load(alloc, p.bold),
+            .mono = Face.load(alloc, p.mono),
         };
     }
 
@@ -146,6 +162,8 @@ pub const Text = struct {
     }
 
     pub fn draw(self: *Text, cnv: *render.Canvas, x: f32, y: f32, s: []const u8, size: f32, col: render.Color, bold: bool) f32 {
+        const t_text = perf.subBegin();
+        defer perf.subEnd(.text, t_text);
         const px: u16 = @intCast(@max(10, @as(i32, @intFromFloat(@round(size * 10)))));
         const pen_y = y + self.ascent(size, bold);
         var pen_x = x;

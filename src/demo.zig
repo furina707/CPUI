@@ -1,6 +1,7 @@
 //! Offline component/rendering showcase: generates preview PNGs with real CPUI widgets.
 const std = @import("std");
 const cpui = @import("cpui.zig");
+const image_mod = @import("image.zig");
 
 fn findNodeByWidget(ctx: *cpui.Context, id: cpui.Id) usize {
     var i = ctx.nodes.items.len;
@@ -15,31 +16,27 @@ const BACKDROP_ID = cpui.hashId(0xB00, "aurora");
 const HOVER_BTN = cpui.hashId(7, "hover_primary");
 const HOVER_ICON = cpui.hashId(7, "hover_icon");
 
-/// Vivid backdrop so frosted glass blur is visibly demonstrated.
-fn drawAurora(cnv: *cpui.Canvas, ctx: *cpui.Context, r: cpui.Rect, _: ?*anyopaque) void {
-    const s = ctx.scale;
+/// Character wallpaper backdrop: the frosted glass panels blur it for real.
+const Backdrop = struct {
+    img: *const image_mod.Image,
+    cover: image_mod.Cover,
+};
+
+fn drawBackdrop(cnv: *cpui.Canvas, _: *cpui.Context, r: cpui.Rect, user: ?*anyopaque) void {
+    const bd: *const Backdrop = @ptrCast(@alignCast(user.?));
     const old = cnv.pushClip(r);
     defer cnv.setClip(old);
-    cnv.clear(0x090d18);
-    cnv.dropShadow(cpui.Rect.init(r.x - 110 * s, r.y - 60 * s, 320 * s, 240 * s), 120 * s, 150 * s, 0, cpui.render.withAlpha(0x7c3aed, 0.9));
-    cnv.dropShadow(cpui.Rect.init(r.right() - 280 * s, r.y + 20 * s, 300 * s, 240 * s), 120 * s, 160 * s, 0, cpui.render.withAlpha(0x06b6d4, 0.8));
-    cnv.dropShadow(cpui.Rect.init(r.x + 160 * s, r.bottom() - 250 * s, 380 * s, 220 * s), 120 * s, 160 * s, 0, cpui.render.withAlpha(0xf43f5e, 0.7));
-    cnv.dropShadow(cpui.Rect.init(r.right() - 200 * s, r.bottom() - 200 * s, 280 * s, 200 * s), 110 * s, 150 * s, 0, cpui.render.withAlpha(0xf59e0b, 0.65));
-    const cols = [_]u32{ 0x8b5cf6, 0x38bdf8, 0x2dd4bf, 0xf59e0b, 0xf472ac, 0x45d48e };
-    for (cols, 0..) |col, i| {
-        const x = r.x + (26 + @as(f32, @floatFromInt(i)) * 172) * s;
-        cnv.blendRoundRect(cpui.Rect.init(x, r.y + 120 * s, 96 * s, r.h - 180 * s), 44 * s, cpui.render.withAlpha(col, 0.78));
-    }
-    for (0..7) |i| {
-        const y = r.y + (36 + @as(f32, @floatFromInt(i)) * 92) * s;
-        cnv.strokeLine(r.x, y, r.right(), y - 70 * s, 2 * s, cpui.render.withAlpha(0xffffff, 0.07));
-    }
+    cnv.clear(0xe9edf4);
+    image_mod.drawCoverFramed(cnv, bd.img.*, r, bd.cover);
+    // Gentle scrim: the artwork is pastel and bright, and the glass panels sit on
+    // top of it, so pull the whole wallpaper down a notch to keep label contrast.
+    cnv.blendRoundRect(r, 0, cpui.render.rgba(0x08, 0x0e, 0x1e, 0x3d));
 }
 
-fn addAuroraBackdrop(ctx: *cpui.Context) void {
+fn addImageBackdrop(ctx: *cpui.Context, bd: *const Backdrop) void {
     _ = ctx.beginBox(.{ .dir = .column, .w = .grow(), .h = .grow(), .bg = ctx.theme.bg });
     const idx = ctx.customArea(BACKDROP_ID, .{ .w = .grow(), .h = .grow(), .clip = true });
-    ctx.attachCustomDraw(findNodeByWidget(ctx, BACKDROP_ID), drawAurora, null);
+    ctx.attachCustomDraw(findNodeByWidget(ctx, BACKDROP_ID), drawBackdrop, @constCast(bd));
     _ = idx;
     ctx.closeBox();
 }
@@ -48,22 +45,22 @@ fn drawDeco(cnv: *cpui.Canvas, ctx: *cpui.Context, r: cpui.Rect, _: ?*anyopaque)
     const s = ctx.scale;
     const old = cnv.pushClip(r);
     defer cnv.setClip(old);
-    cnv.blendRoundRect(r, 10 * s, cpui.render.withAlpha(0x0b1020, 0.45));
-    const swatches = [_]u32{ 0x8b5cf6, 0x2dd4bf, 0x38bdf8, 0xf59e0b, 0xf472ac, 0x45d48e };
+    cnv.blendRoundRect(r, 10 * s, cpui.render.withAlpha(0xffffff, 0.52));
+    const swatches = [_]u32{ 0x0a84ff, 0x30d158, 0x64d2ff, 0xff9f0a, 0xff375f, 0xbf5af2 };
     const cw = (r.w - 48 * s) / @as(f32, @floatFromInt(swatches.len));
     for (swatches, 0..) |col, i| {
         const x = r.x + 24 * s + @as(f32, @floatFromInt(i)) * cw;
         cnv.fillRoundRect(cpui.Rect.init(x + 3 * s, r.y + 14 * s, cw - 6 * s, 28 * s), 6 * s, col);
         cnv.glossSheen(cpui.Rect.init(x + 3 * s, r.y + 14 * s, cw - 6 * s, 28 * s), 6 * s, 0.5);
     }
-    _ = ctx.fonts.draw(cnv, r.x + 24 * s, r.y + 58 * s, "自定义绘制区域 · 圆角 / 描边 / 色板 / 中文文本", 12 * s, 0xdbe4f7, false);
-    cnv.fillCircle(r.x + 34 * s, r.y + 100 * s, 9 * s, cpui.render.withAlpha(0x8b5cf6, 0.9));
-    cnv.fillCircle(r.x + 56 * s, r.y + 100 * s, 9 * s, cpui.render.withAlpha(0x2dd4bf, 0.75));
-    cnv.fillTriangle(.{ .x = r.x + 80 * s, .y = r.y + 91 * s }, .{ .x = r.x + 80 * s, .y = r.y + 109 * s }, .{ .x = r.x + 98 * s, .y = r.y + 100 * s }, 0xf59e0b);
-    _ = ctx.fonts.draw(cnv, r.x + 120 * s, r.y + 92 * s, "圆 / 半透明叠加 / 三角形", 11 * s, 0xc4d0e8, false);
+    _ = ctx.fonts.draw(cnv, r.x + 24 * s, r.y + 58 * s, "自定义绘制区域 · 圆角 / 描边 / 色板 / 中文文本", 12 * s, 0x1b2233, false);
+    cnv.fillCircle(r.x + 34 * s, r.y + 100 * s, 9 * s, cpui.render.withAlpha(0x0a84ff, 0.9));
+    cnv.fillCircle(r.x + 56 * s, r.y + 100 * s, 9 * s, cpui.render.withAlpha(0x30d158, 0.75));
+    cnv.fillTriangle(.{ .x = r.x + 80 * s, .y = r.y + 91 * s }, .{ .x = r.x + 80 * s, .y = r.y + 109 * s }, .{ .x = r.x + 98 * s, .y = r.y + 100 * s }, 0xff9f0a);
+    _ = ctx.fonts.draw(cnv, r.x + 120 * s, r.y + 92 * s, "圆 / 半透明叠加 / 三角形", 11 * s, 0x4a5568, false);
 }
 
-fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
+fn renderWidgets(alloc: std.mem.Allocator, path: []const u8, bd: *const Backdrop) !void {
     const HD: f32 = 2.0; // 2x supersampled output (2160x1200)
     const W: i32 = 1080 * @as(i32, @intFromFloat(HD));
     const H: i32 = 600 * @as(i32, @intFromFloat(HD));
@@ -89,29 +86,31 @@ fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
         ctx.time_ms +%= 16;
         if (hover_ready) ctx.pushEvent(.{ .kind = .mouse_move, .x = hx, .y = hy });
         ctx.beginFrame(@floatFromInt(W), @floatFromInt(H));
-        addAuroraBackdrop(&ctx);
+        addImageBackdrop(&ctx, bd);
 
         ctx.beginOverlay();
-        _ = ctx.beginBox(.{ .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(20), .gap = 14 });
+        _ = ctx.beginBox(.{ .dir = .column, .w = .grow(), .h = .grow(), .pad = .{
+            .top = 20, .bottom = 20, .left = 20, .right = 300,
+        }, .gap = 14 });
 
         // Floating frosted-glass header
         _ = cpui.glassBox(&ctx, .{
             .dir = .row, .w = .grow(), .h = .px(60), .pad = .xy(20, 0),
-            .align_items = .center, .gap = 16, .radius = 16, .glass_blur = 14,
+            .align_items = .center, .gap = 16, .radius = 22, .glass_blur = 34,
             .glass_highlight = 1.0, .float = true, .elevation = 14, .hover_lift = 2,
         });
-        cpui.label(&ctx, "CPUI 组件展示 · 磨砂玻璃 / 悬浮态", 20, 0xf4f6ff, true);
-        cpui.label(&ctx, "纯 Zig 即时模式 CPU 软件渲染 UI 库（Windows / 零 C 依赖）", 12, 0xc8d4ee, false);
+        cpui.label(&ctx, "CPUI 组件展示 · 磨砂玻璃 / 悬浮态", 20, 0x1b2233, true);
+        cpui.label(&ctx, "纯 Zig 即时模式 CPU 软件渲染 UI 库（Windows / 零 C 依赖）", 12, 0x3d475c, false);
         ctx.closeBox();
 
         // Main frosted-glass floating panel
         _ = cpui.glassBox(&ctx, .{
             .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(18), .gap = 11,
-            .radius = 18, .glass_blur = 20, .glass_highlight = 0.95,
+            .radius = 26, .glass_blur = 46, .glass_highlight = 1.0,
             .float = true, .elevation = 18, .hover_lift = 3, .glow = 0x9d75ff,
         });
         _ = ctx.beginBox(.{ .dir = .row, .w = .grow(), .h = .px(36), .gap = 10, .align_items = .center });
-        cpui.label(&ctx, "按钮", 12, 0xbcc8e4, false);
+        cpui.label(&ctx, "按钮", 12, 0x6d778b, false);
         _ = cpui.button(&ctx, "普通", .normal);
         _ = cpui.buttonOpts(&ctx, HOVER_BTN, "主按钮 · 悬浮", .accent, true);
         _ = cpui.button(&ctx, "危险", .danger);
@@ -119,7 +118,7 @@ fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
         ctx.closeBox();
 
         _ = ctx.beginBox(.{ .dir = .row, .w = .grow(), .h = .px(48), .gap = 8, .align_items = .center });
-        cpui.label(&ctx, "图标", 12, 0xbcc8e4, false);
+        cpui.label(&ctx, "图标", 12, 0x6d778b, false);
         _ = cpui.iconButton(&ctx, null, .play, .accent, 44);
         _ = cpui.iconButton(&ctx, HOVER_ICON, .pause, .normal, 44);
         _ = cpui.iconButton(&ctx, null, .stop, .normal, 44);
@@ -129,7 +128,7 @@ fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
 
         cpui.separator(&ctx, false);
         _ = ctx.beginBox(.{ .dir = .row, .w = .grow(), .h = .px(34), .gap = 26, .align_items = .center });
-        cpui.label(&ctx, "开关/复选", 12, 0xbcc8e4, false);
+        cpui.label(&ctx, "开关/复选", 12, 0x6d778b, false);
         _ = cpui.toggle(&ctx, null, "循环播放", &loop_on);
         _ = cpui.toggle(&ctx, null, "自动跟随", &follow);
         _ = cpui.checkbox(&ctx, null, "启用音频", &audio_on);
@@ -138,7 +137,7 @@ fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
 
         cpui.separator(&ctx, false);
         _ = ctx.beginBox(.{ .dir = .row, .w = .grow(), .h = .px(40), .gap = 24, .align_items = .center });
-        cpui.label(&ctx, "滑块/进度", 12, 0xbcc8e4, false);
+        cpui.label(&ctx, "滑块/进度", 12, 0x6d778b, false);
         _ = cpui.sliderEx(&ctx, cpui.hashId(1, "vol"), "音量", &volume, 0, 100, 1, 200, true);
         _ = cpui.sliderEx(&ctx, cpui.hashId(1, "vel"), "力度", &velocity, 1, 127, 1, 200, true);
         _ = cpui.progressBar(&ctx, 68, 100, 120);
@@ -146,9 +145,9 @@ fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
 
         cpui.separator(&ctx, false);
         _ = ctx.beginBox(.{ .dir = .row, .w = .grow(), .h = .px(34), .gap = 20, .align_items = .center });
-        cpui.label(&ctx, "文本输入", 12, 0xbcc8e4, false);
+        cpui.label(&ctx, "文本输入", 12, 0x6d778b, false);
         _ = cpui.textField(&ctx, null, &name_buf, "输入名称", 260);
-        cpui.monoLabel(&ctx, "00:12.345", 18, 0x35d6bb);
+        cpui.monoLabel(&ctx, "00:12.345", 18, 0x0f766e);
         ctx.closeBox();
 
         cpui.separator(&ctx, false);
@@ -175,7 +174,7 @@ fn renderWidgets(alloc: std.mem.Allocator, path: []const u8) !void {
     try cnv.savePng(alloc, path);
 }
 
-fn renderGraphics(alloc: std.mem.Allocator, path: []const u8) !void {
+fn renderGraphics(alloc: std.mem.Allocator, path: []const u8, bd: *const Backdrop) !void {
     const HD: f32 = 2.0; // 2x supersampled output (1920x1280)
     const W: i32 = 960 * @as(i32, @intFromFloat(HD));
     const H: i32 = 640 * @as(i32, @intFromFloat(HD));
@@ -191,49 +190,48 @@ fn renderGraphics(alloc: std.mem.Allocator, path: []const u8) !void {
         ctx.time_ms +%= 16;
         ctx.pushEvent(.{ .kind = .mouse_move, .x = @as(f32, @floatFromInt(W)) * 0.5, .y = @as(f32, @floatFromInt(H)) * 0.375 });
         ctx.beginFrame(@floatFromInt(W), @floatFromInt(H));
-        addAuroraBackdrop(&ctx);
+        addImageBackdrop(&ctx, bd);
 
         ctx.beginOverlay();
-        _ = ctx.beginBox(.{ .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(28), .gap = 18 });
+        _ = ctx.beginBox(.{ .dir = .column, .w = .grow(), .h = .grow(), .pad = .{
+            .top = 28, .bottom = 28, .left = 28, .right = 220,
+        }, .gap = 18 });
 
         // Frosted header bar
         _ = cpui.glassBox(&ctx, .{
             .dir = .column, .w = .grow(), .h = .px(82), .pad = .xy(24, 0),
-            .align_items = .center, .gap = 4, .radius = 16, .glass_blur = 12,
+            .align_items = .center, .gap = 4, .radius = 22, .glass_blur = 30,
             .glass_highlight = 1.0, .float = true, .elevation = 16,
         });
-        cpui.label(&ctx, "CPUI 渲染能力 · 磨砂 / 玻璃 / 悬浮", 22, 0xf4f6ff, true);
-        cpui.label(&ctx, "模糊背景 · 半透明着色 · 高光内描边 · 多层柔和阴影 · 平滑悬浮反馈", 12, 0xc8d4ee, false);
+        cpui.label(&ctx, "CPUI 渲染能力 · 磨砂 / 玻璃 / 悬浮", 22, 0x1b2233, true);
+        cpui.label(&ctx, "Liquid Glass 材质（macOS 26/27）· 透镜边缘 · 自适应着色 · 高光内描边 · 多层柔和阴影", 12, 0x3d475c, false);
         ctx.closeBox();
 
         // Three glass cards with different blur strengths
         _ = ctx.beginBox(.{ .dir = .row, .w = .grow(), .h = .px(220), .gap = 16 });
         _ = cpui.glassBox(&ctx, .{
             .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(16), .gap = 8,
-            .radius = 16, .glass_blur = 6, .float = true, .elevation = 10, .hover_lift = 3,
-            .glass_tint = cpui.render.rgba(0x18, 0x20, 0x36, 0x80),
+            .radius = 22, .glass_blur = 14, .float = true, .elevation = 10, .hover_lift = 3,
         });
-        cpui.label(&ctx, "轻磨砂 · blur 6", 14, 0xffffff, true);
-        cpui.label(&ctx, "保留更多背景细节", 11, 0xd6e0f5, false);
+        cpui.label(&ctx, "轻磨砂 · blur 14", 14, 0x1b2233, true);
+        cpui.label(&ctx, "保留更多背景细节", 11, 0x4a5568, false);
         _ = cpui.progressBar(&ctx, 38, 100, 120);
         ctx.closeBox();
         _ = cpui.glassBox(&ctx, .{
             .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(16), .gap = 8,
-            .radius = 16, .glass_blur = 16, .float = true, .elevation = 16, .hover_lift = 3,
-            .glass_tint = cpui.render.rgba(0x1a, 0x24, 0x3d, 0x9c),
+            .radius = 22, .glass_blur = 30, .float = true, .elevation = 16, .hover_lift = 3,
             .glow = 0x38bdf8,
         });
-        cpui.label(&ctx, "标准玻璃 · blur 16", 14, 0xffffff, true);
-        cpui.label(&ctx, "模糊 / 着色 / 光泽 / 内描边", 11, 0xd6e0f5, false);
+        cpui.label(&ctx, "标准玻璃 · blur 30", 14, 0x1b2233, true);
+        cpui.label(&ctx, "模糊 / 着色 / 光泽 / 内描边", 11, 0x4a5568, false);
         _ = cpui.button(&ctx, "悬浮高亮", .accent);
         ctx.closeBox();
         _ = cpui.glassBox(&ctx, .{
             .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(16), .gap = 8,
-            .radius = 16, .glass_blur = 30, .float = true, .elevation = 22, .hover_lift = 4,
-            .glass_tint = cpui.render.rgba(0x24, 0x1a, 0x42, 0xa8),
+            .radius = 22, .glass_blur = 44, .float = true, .elevation = 22, .hover_lift = 4,
         });
-        cpui.label(&ctx, "深磨砂 · blur 30", 14, 0xffffff, true);
-        cpui.label(&ctx, "柔和散景与高悬浮高度", 11, 0xd6e0f5, false);
+        cpui.label(&ctx, "深磨砂 · blur 44", 14, 0x1b2233, true);
+        cpui.label(&ctx, "柔和散景与高悬浮高度", 11, 0x4a5568, false);
         _ = cpui.progressBar(&ctx, 82, 100, 120);
         ctx.closeBox();
         ctx.closeBox(); // card row
@@ -241,11 +239,11 @@ fn renderGraphics(alloc: std.mem.Allocator, path: []const u8) !void {
         // Wide floating glass card with interactive controls
         _ = cpui.glassBox(&ctx, .{
             .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(18), .gap = 12,
-            .radius = 18, .glass_blur = 22, .glass_highlight = 1.0,
+            .radius = 26, .glass_blur = 40, .glass_highlight = 1.0,
             .float = true, .elevation = 20, .hover_lift = 4, .glow = 0x9d75ff,
         });
         _ = ctx.beginBox(.{ .dir = .row, .w = .grow(), .h = .px(36), .gap = 12, .align_items = .center });
-        cpui.label(&ctx, "悬浮控件", 13, 0xe8eeff, true);
+        cpui.label(&ctx, "悬浮控件", 13, 0x1b2233, true);
         _ = cpui.button(&ctx, "普通", .normal);
         _ = cpui.button(&ctx, "主按钮", .accent);
         _ = cpui.button(&ctx, "危险", .danger);
@@ -258,11 +256,11 @@ fn renderGraphics(alloc: std.mem.Allocator, path: []const u8) !void {
         _ = cpui.iconButton(&ctx, null, .rewind, .normal, 40);
         _ = cpui.iconButton(&ctx, null, .loop, .accent, 40);
         cpui.separator(&ctx, true);
-        cpui.monoLabel(&ctx, "00:00.000  120 BPM  1/8", 18, 0x35d6bb);
+        cpui.monoLabel(&ctx, "00:00.000  120 BPM  1/8", 18, 0x0f766e);
         ctx.closeBox();
         cpui.separator(&ctx, false);
         _ = ctx.beginBox(.{ .dir = .row, .w = .grow(), .h = .px(40), .gap = 20, .align_items = .center });
-        cpui.label(&ctx, "中文 / English / 1234567890", 18, 0xf4f6ff, true);
+        cpui.label(&ctx, "中文 / English / 1234567890", 18, 0x1b2233, true);
         _ = cpui.progressBar(&ctx, 68, 100, 160);
         ctx.closeBox();
         ctx.closeBox(); // bottom card
@@ -276,7 +274,19 @@ fn renderGraphics(alloc: std.mem.Allocator, path: []const u8) !void {
 
 pub fn main() !void {
     const alloc = std.heap.page_allocator;
-    try renderWidgets(alloc, "widgets.png");
-    try renderGraphics(alloc, "graphics.png");
+    const img = image_mod.loadPng(alloc, "assets/backdrop_xuanling.png") catch |err| {
+        std.debug.print("backdrop assets/backdrop_xuanling.png: {t}\n", .{err});
+        return err;
+    };
+    defer img.deinit(alloc);
+    std.debug.print("backdrop {d}x{d}\n", .{ img.w, img.h });
+
+    // Framing: zoom slightly past the plain cover fit and park the character in
+    // the wallpaper column the panels leave open on the right.
+    const widgets_bd = Backdrop{ .img = &img, .cover = .{ .focus_x = 0.402, .focus_y = 0.458, .zoom = 1.35 } };
+    const graphics_bd = Backdrop{ .img = &img, .cover = .{ .focus_x = 0.365, .focus_y = 0.458, .zoom = 1.25 } };
+
+    try renderWidgets(alloc, "widgets.png", &widgets_bd);
+    try renderGraphics(alloc, "graphics.png", &graphics_bd);
     std.debug.print("CPUI demo wrote widgets.png and graphics.png\n", .{});
 }

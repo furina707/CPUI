@@ -336,19 +336,22 @@ test "Toggle and checkbox update bound booleans" {
     try testing.expect(flag);
 }
 
-test "Theme switch changes rendered background pixels" {
+test "Theme token override changes rendered background pixels" {
     var pair = try setupCtx();
     defer cleanup(&pair);
     runFrame(&pair.ctx, &pair.cnv, struct {
         fn build(_: *cpui.Context) void {}
     }.build);
-    const dark_bg = pair.cnv.px[0];
-    pair.ctx.setTheme(cpui.Theme.light());
+    const base_bg = pair.cnv.px[0];
+    // CPUI ships a single theme; callers restyle it by overriding tokens.
+    var restyled = cpui.Theme{};
+    restyled.bg = cpui.render.rgb(0xec, 0xef, 0xf5);
+    pair.ctx.setTheme(restyled);
     runFrame(&pair.ctx, &pair.cnv, struct {
         fn build(_: *cpui.Context) void {}
     }.build);
-    const light_bg = pair.cnv.px[0];
-    try testing.expect(dark_bg != light_bg);
+    const new_bg = pair.cnv.px[0];
+    try testing.expect(base_bg != new_bg);
 }
 
 test "Pure-Zig TrueType parser rasterizes Latin and CJK glyphs" {
@@ -423,6 +426,58 @@ test "blurBackdrop smooths high-contrast stripes without touching canvas" {
     );
     try testing.expect((cnv.px[32 * 64 + 32] & 0xff) > 0);
     try testing.expectEqual(@as(u32, 0xffff0000), cnv.px[2 * 64 + 2]);
+}
+
+test "blurBackdrop: flat backdrop stays flat (no window drift, no scratch bleed)" {
+    var cnv = try cpui.Canvas.init(testing.allocator, 64, 48);
+    defer testing.allocator.free(cnv.px);
+    cnv.clear(0x808080);
+    const scratch = try testing.allocator.alloc(u32, 64 * 48 * 2);
+    defer testing.allocator.free(scratch);
+    // Poison the scratch buffer: a correct blur must never read stale values back
+    // out of the part of the region it did not write.
+    @memset(scratch, 0xff000000);
+    const r = cpui.Rect.init(12, 10, 40, 28);
+    const blurred = cnv.blurBackdrop(r, 8, scratch);
+    var worst: i32 = 0;
+    var y: usize = 0;
+    while (y < 48) : (y += 1) {
+        var x: usize = 0;
+        while (x < 64) : (x += 1) {
+            const in_rect = @as(f32, @floatFromInt(x)) >= r.x and @as(f32, @floatFromInt(x)) < r.right() and
+                @as(f32, @floatFromInt(y)) >= r.y and @as(f32, @floatFromInt(y)) < r.bottom();
+            if (!in_rect) continue;
+            const p = blurred[y * 64 + x];
+            const rr: i32 = @intCast((p >> 16) & 0xff);
+            const gg: i32 = @intCast((p >> 8) & 0xff);
+            const bb: i32 = @intCast(p & 0xff);
+            const d = @max(@abs(rr - 0x80), @max(@abs(gg - 0x80), @abs(bb - 0x80)));
+            worst = @max(worst, @as(i32, @intCast(d)));
+        }
+    }
+    try testing.expect(worst <= 1);
+}
+
+test "frostedGlass keeps rim light continuous along the top edge" {
+    var cnv = try cpui.Canvas.init(testing.allocator, 200, 80);
+    defer testing.allocator.free(cnv.px);
+    cnv.clear(0x303030);
+    const scratch = try testing.allocator.alloc(u32, 200 * 80 * 2);
+    defer testing.allocator.free(scratch);
+    const r = cpui.Rect.init(10, 10, 180, 60);
+    cnv.frostedGlass(r, 12, 6, cpui.render.rgba(0x20, 0x28, 0x40, 0x99), cpui.render.withAlpha(0xffffff, 0.0), 1.0, scratch);
+    // Walk the inner rim one pixel below the top edge (skipping the rounded
+    // corners): neighbouring pixels must not jump (the old quadrant switch put a
+    // step at 3/4 of the width).
+    var prev: i32 = -1;
+    var max_step: i32 = 0;
+    var x: usize = 40;
+    while (x < 160) : (x += 1) {
+        const lum: i32 = @intCast((cnv.px[11 * 200 + x] >> 16) & 0xff);
+        if (prev >= 0) max_step = @max(max_step, @as(i32, @intCast(@abs(lum - prev))));
+        prev = lum;
+    }
+    try testing.expect(max_step <= 4);
 }
 
 test "elevatedShadow and glossSheen add depth and top specular light" {

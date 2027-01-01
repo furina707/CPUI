@@ -3,6 +3,7 @@
 const std = @import("std");
 const ctx_mod = @import("context.zig");
 const render = @import("render.zig");
+const perf = @import("perf.zig");
 
 const win32 = struct {
     pub const HANDLE = ?*anyopaque;
@@ -131,6 +132,8 @@ const win32 = struct {
     pub extern "user32" fn SetProcessDpiAwarenessContext(ctx: isize) i32;
     pub extern "user32" fn EnumDisplaySettingsW(device: ?[*:0]const u16, mode_num: u32, devmode: *DEVMODEW) i32;
     pub extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) HINSTANCE;
+    pub extern "user32" fn GetConsoleWindow() ?*anyopaque;
+    pub extern "user32" fn IsWindowVisible(hwnd: HWND) i32;
     pub extern "kernel32" fn GetTickCount64() u64;
     pub extern "kernel32" fn Sleep(ms: u32) void;
     pub extern "gdi32" fn CreateSolidBrush(color: u32) HBRUSH;
@@ -172,6 +175,11 @@ const WM_CHAR: u32 = 0x0102;
 const WM_ERASEBKGND: u32 = 0x0014;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
+/// Draw the host's round close button permanently. Set to `false` before
+/// `runWithPaint` when the client area should show nothing but app content;
+/// the button then only appears while the pointer sits in the top-right
+/// corner (Alt+F4 / the app's own menu still close the window).
+pub var show_close_button: bool = true;
 const WS_POPUP: u32 = 0x80000000;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const GWLP_USERDATA: i32 = -21;
@@ -190,6 +198,7 @@ const HostState = struct {
     /// Logical-to-physical DPI scale before supersampling.
     base_scale: f32 = 1,
     pending_render: bool = true,
+    btn_hover: bool = false,
     dragging: bool = false,
     drag_x: i32 = 0,
     drag_y: i32 = 0,
@@ -475,18 +484,39 @@ fn present(st: *HostState, hwnd: win32.HWND, dc: ?*anyopaque) void {
     if (ss > 1) st.ss_fb.resize(ctx.alloc, @intCast(rw * rh)) catch return;
     const hi_buf = if (ss > 1) st.ss_fb.items else st.fb.items;
     var canvas = render.Canvas.fromBuffer(hi_buf, rw, rh);
-    ctx.beginFrame(@floatFromInt(rw), @floatFromInt(rh));
-    // Note: app builder callback is invoked via global hook below
-    if (build_hook) |hook| hook(ctx);
-    ctx.endFrame(&canvas);
-    if (paint_hook) |ph| ph(ctx, &canvas);
-
-    // Borderless window close button (rounded, always on top)
+    // The borderless close button lives on top of the canvas, so its hover
+    // state has to join the damage test before the frame is rasterized.
     const s = ctx.scale;
     const btn: render.Rect = .init(@as(f32, @floatFromInt(rw)) - 46 * s, 10 * s, 28 * s, 26 * s);
     const hover_x = btn.contains(ctx.mouse_x, ctx.mouse_y);
-    canvas.fillRoundRect(btn, 6 * s, if (hover_x) 0xd94362 else 0x212a3d);
-    _ = ctx.fonts.drawCentered(&canvas, btn, "×", 15 * s, if (hover_x) 0xffffff else 0xa7b2c9, false);
+    if (hover_x != st.btn_hover) {
+        st.btn_hover = hover_x;
+        ctx.invalidate();
+    }
+    ctx.beginFrame(@floatFromInt(rw), @floatFromInt(rh));
+    perf.beginFrame();
+    // Note: app builder callback is invoked via global hook below
+    if (build_hook) |hook| hook(ctx);
+    perf.mark(.build);
+    ctx.endFrame(&canvas); // stamps .layout and .paint; calls perf.endFrame()
+    // Nothing moved since the last frame: keep the presented surface as-is.
+    if (!ctx.frame_dirty and paint_hook == null) {
+        perf.mark(.present);
+        perf.endFrame();
+        return;
+    }
+    if (paint_hook) |ph| ph(ctx, &canvas);
+
+    // Borderless window close button (rounded, always on top).
+    // Hidden unless the pointer is the top-right corner so the client area can
+    // show nothing but app content (pdfview uses this for an edge-to-edge page).
+    // Borderless window close button (rounded, always on top).
+    // When `show_close_button` is false it only appears while the pointer is in
+    // the top-right corner, so the client area can show nothing but app content.
+    if (show_close_button or hover_x) {
+        canvas.fillRoundRect(btn, 6 * s, if (hover_x) 0xd94362 else 0xeff2f8);
+        _ = ctx.fonts.drawCentered(&canvas, btn, "×", 15 * s, if (hover_x) 0xffffff else 0x46506a, false);
+    }
 
     // Box-filter supersampled canvas down to physical client pixels (SSAA).
     if (ss > 1) {
@@ -494,21 +524,19 @@ fn present(st: *HostState, hwnd: win32.HWND, dc: ?*anyopaque) void {
         canvas.downsampleInto(&lo, @intCast(ss));
     }
 
-    st.gdi_buf.clearRetainingCapacity();
-    st.gdi_buf.resize(ctx.alloc, @intCast(cw * ch)) catch return;
-    for (st.fb.items, 0..) |p, i| {
-        // canvas.px is 0xAARRGGBB. On little-endian x86, BGRA byte order in memory is:
-        // byte0=B, byte1=G, byte2=R, byte3=A -> u32 value = 0xAARRGGBB (identical!).
-        // (Previously swapped R/B here, turning purple into pink, orange into blue!)
-        st.gdi_buf.items[i] = p | 0xff000000;
-    }
-
+    // canvas.px is 0xAARRGGBB; on little-endian x86 that is byte0=B, byte1=G,
+    // byte2=R, byte3=A, i.e. exactly the DIB layout, and BI_RGB ignores alpha.
+    // Every canvas write already stores an opaque top byte, so the pixels can
+    // be handed to GDI straight from the frame buffer - the old per-pixel
+    // `| 0xff000000` copy into a second surface cost a full 1.7 Mpx pass.
     var bmi: win32.BITMAPINFO = .{};
     bmi.bmiHeader.biWidth = cw;
     bmi.bmiHeader.biHeight = -ch;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
-    _ = win32.StretchDIBits(dc, 0, 0, cw, ch, 0, 0, cw, ch, st.gdi_buf.items.ptr, &bmi, 0, 0x00CC0020);
+    _ = win32.StretchDIBits(dc, 0, 0, cw, ch, 0, 0, cw, ch, st.fb.items.ptr, &bmi, 0, 0x00CC0020);
+    perf.mark(.present);
+    perf.endFrame();
 }
 
 pub const BuildHook = *const fn (*ctx_mod.Context) void;
@@ -527,6 +555,41 @@ fn displayRefreshHz() f32 {
     return 60;
 }
 
+/// Why the host refuses to start: the executable was linked as a
+/// console-subsystem binary, so Windows either spawns a black console window in
+/// front of the UI or runs the UI inside a terminal. Both are unacceptable for a
+/// CPUI app; build with `exe.subsystem = .windows` instead.
+pub const HostError = error{ ConsoleSubsystemNotAllowed, CreateWindowFailed };
+
+pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
+pub const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
+
+/// PE subsystem of the running executable, read straight from its in-memory
+/// NT headers (offset 0x3C -> PE signature -> optional header +0x44).
+/// `GetConsoleWindow()` is not usable here: it returns null whenever the process
+/// has no console attached, even for a console-subsystem binary.
+pub fn subsystem() ?u16 {
+    const base: [*]const u8 = @ptrCast(win32.GetModuleHandleW(null) orelse return null);
+    const pe_off = std.mem.readInt(u32, base[0x3C..][0..4], .little);
+    if (!std.mem.eql(u8, base[pe_off..][0..4], "PE\x00\x00")) return null;
+    return std.mem.readInt(u16, base[pe_off + 4 + 20 + 68 ..][0..2], .little);
+}
+
+/// True when this binary was linked as a console application.
+pub fn isConsoleSubsystem() bool {
+    return (subsystem() orelse IMAGE_SUBSYSTEM_WINDOWS_CUI) == IMAGE_SUBSYSTEM_WINDOWS_CUI;
+}
+
+/// Kept for callers that want the console-handle view; not used for the guard.
+pub fn hasConsole() bool {
+    return win32.GetConsoleWindow() != null;
+}
+
+/// Guard called by every host entry point.
+pub fn forbidConsoleHost() HostError!void {
+    if (isConsoleSubsystem()) return error.ConsoleSubsystemNotAllowed;
+}
+
 pub fn run(alloc: std.mem.Allocator, title: []const u8, width: i32, height: i32, scale: f32, hook: BuildHook) !void {
     try runWithPaint(alloc, title, width, height, scale, hook, null);
 }
@@ -541,6 +604,9 @@ pub fn runWithPaint(alloc: std.mem.Allocator, title: []const u8, width: i32, hei
 }
 
 pub fn runWithPaintHd(alloc: std.mem.Allocator, title: []const u8, width: i32, height: i32, scale: f32, supersample: u32, hook: BuildHook, ph: ?PaintHook) !void {
+    // A console-subsystem build shows a black console window behind (or instead
+    // of) the UI. Refuse to start rather than shipping that experience.
+    try forbidConsoleHost();
     paint_hook = ph;
     defer paint_hook = null;
     const ctx = try alloc.create(ctx_mod.Context);
@@ -631,6 +697,9 @@ pub fn runWithPaintHd(alloc: std.mem.Allocator, title: []const u8, width: i32, h
         ctx.time_ms = win32.GetTickCount64();
         _ = win32.InvalidateRect(hwnd, null, 0);
         _ = win32.UpdateWindow(hwnd);
-        if (win32.DwmFlush() < 0) win32.Sleep(fallback_ms);
+        if (!perf.enabled) {
+            // Steady state: exactly one composite per display refresh.
+            if (win32.DwmFlush() < 0) win32.Sleep(fallback_ms);
+        }
     }
 }

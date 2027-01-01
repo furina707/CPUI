@@ -12,12 +12,26 @@
 const std = @import("std");
 const text_mod = @import("text.zig");
 const render = @import("render.zig");
+const perf = @import("perf.zig");
 
 pub const Rect = render.Rect;
 pub const Color = render.Color;
 pub const Canvas = render.Canvas;
 pub const Id = u64;
 pub const Theme = @import("theme.zig").Theme;
+/// One fully composited glass surface (elevation shadow + blurred backdrop +
+/// film + rim) captured from a clean full frame. Switching pages keeps the
+/// wallpaper, the panel rects and the tint, so the costly blur and per-pixel
+/// compositing can be blitted back instead of recomputed.
+pub const GlassCache = struct {
+    key: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    stamp: u32,
+    buf: []u32,
+};
 pub const EventKind = enum { mouse_move, mouse_down, mouse_up, wheel, hwheel, key_down, key_up, char, right_down, right_up, middle_down, middle_up };
 
 pub const Key = enum(u16) {
@@ -118,6 +132,9 @@ pub const BoxStyle = struct {
     shadow: bool = false,
     /// Frosted glass surface (blurs the backdrop beneath this box).
     glass: bool = false,
+    /// Use the liquid-glass material (lens bevel + adaptive pour) instead of the
+    /// plain frosted film. Falls back to the theme token when false.
+    glass_liquid: bool = false,
     /// Blur radius in logical px for glass surfaces.
     glass_blur: f32 = 12,
     /// Override the theme glass tint (straight alpha).
@@ -143,7 +160,7 @@ pub const PaintCmd = union(enum) {
     border: struct { r: Rect, radius: f32, width: f32, col: Color },
     gradient: struct { r: Rect, radius: f32, top: Color, bottom: Color },
     shadow: struct { r: Rect, radius: f32, blur: f32, oy: f32, col: render.Rgba },
-    glass: struct { r: Rect, radius: f32, blur: f32, tint: render.Rgba, border: render.Rgba, highlight: f32 },
+    glass: struct { r: Rect, radius: f32, blur: f32, tint: render.Rgba, border: render.Rgba, highlight: f32, liquid: bool = false },
     sheen: struct { r: Rect, radius: f32, strength: f32 },
     elevation: struct { r: Rect, radius: f32, amount: f32, col: render.Rgba },
     circle: struct { cx: f32, cy: f32, r: f32, col: render.Rgba },
@@ -211,7 +228,215 @@ pub const Node = struct {
     widget_id: ?Id = null,
     visual: ?WidgetVisual = null,
     is_overlay: bool = false,
+    /// Custom draw output never changes between frames (cached wallpaper etc.).
+    static_draw: bool = false,
 };
+
+// ------------------------------------------------------- damage signatures
+//
+// Immediate-mode rasterizers normally repaint the whole canvas every frame. A
+// 1.7M-pixel glass UI cannot afford that, so each node gets a cheap signature
+// of everything that can change its pixels. Unchanged frames produce no
+// work at all; a hover only repaints the nodes it moved.
+
+/// Extra device px around a dirty node so its shadow / glass rim is included.
+const DAMAGE_PAD: f32 = 72;
+
+/// Per-node expansion of the damage rect: only as wide as that node's own
+/// shadow / glass rim can reach, so small widgets stay cheap to repaint.
+fn damagePad(n: *const Node, scale: f32) f32 {
+    const st = n.style;
+    var pad: f32 = 10;
+    if (st.float or st.elevation > 0) {
+        const elev = if (st.elevation > 0) st.elevation else 12;
+        pad = elev * 2.6 + 8;
+    } else if (st.shadow) {
+        pad = st.glass_blur * 1.2 + 14;
+    } else if (st.glass) {
+        pad = st.glass_blur * 0.8 + 8;
+    }
+    return @min(DAMAGE_PAD, pad) * scale;
+}
+
+fn rectUnion(a: Rect, b: Rect) Rect {
+    if (a.w <= 0 or a.h <= 0) return b;
+    if (b.w <= 0 or b.h <= 0) return a;
+    const x0 = @min(a.x, b.x);
+    const y0 = @min(a.y, b.y);
+    const x1 = @max(a.x + a.w, b.x + b.w);
+    const y1 = @max(a.y + a.h, b.y + b.h);
+    return Rect.init(x0, y0, x1 - x0, y1 - y0);
+}
+
+const Sig = struct {
+    h: u64 = 0xcbf29ce484222325,
+
+    fn u(self: *Sig, v: u64) void {
+        self.h = (self.h ^ v) *% 0x100000001b3;
+        self.h ^= self.h >> 27;
+    }
+    fn f(self: *Sig, v: f32) void {
+        const q: i64 = @intFromFloat(std.math.clamp(@as(f64, v) * 32.0, -9.0e15, 9.0e15));
+        self.u(@bitCast(q));
+    }
+    fn b(self: *Sig, v: bool) void {
+        self.u(@intFromBool(v));
+    }
+    fn txt(self: *Sig, s: []const u8) void {
+        self.u(@intFromPtr(s.ptr));
+        self.u(s.len);
+    }
+    fn col(self: *Sig, c: render.Rgba) void {
+        self.u(@as(u32, @bitCast(c)));
+    }
+    fn optCol(self: *Sig, c: ?render.Rgba) void {
+        if (c) |v| {
+            self.u(1);
+            self.col(v);
+        } else self.u(0);
+    }
+    fn bytes(self: *Sig, s: []const u8) void {        self.u(s.len);
+        for (s) |c| self.u(c);
+    }
+    fn state(self: *Sig, wd: State) void {
+        self.f(wd.hover_t);
+        self.f(@floatFromInt(wd.cursor));
+        self.f(@floatFromInt(wd.anchor));
+        self.b(wd.hovered);
+        self.b(wd.pressed);
+        self.b(wd.focused);
+    }
+    fn style(self: *Sig, st: BoxStyle) void {
+        if (st.bg) |c| {
+            self.u(1);
+            self.u(c);
+        } else self.u(0);
+        if (st.border) |c| {
+            self.u(1);
+            self.u(c);
+        } else self.u(0);
+        self.f(st.border_width);
+        self.f(st.radius);
+        self.f(st.glass_blur);
+        self.f(st.glass_highlight);
+        self.f(st.gloss);
+        self.f(st.elevation);
+        self.f(st.hover_lift);
+        self.b(st.clip);
+        self.b(st.shadow);
+        self.b(st.glass);
+        self.b(st.glass_liquid);
+        self.b(st.float);
+        if (st.glass_tint) |c| {
+            self.u(1);
+            self.col(c);
+        } else self.u(0);
+        if (st.glass_border) |c| {
+            self.u(1);
+            self.col(c);
+        } else self.u(0);
+        if (st.glow) |c| {
+            self.u(1);
+            self.u(c);
+        } else self.u(0);
+    }
+    fn visual(self: *Sig, v: WidgetVisual) void {
+        switch (v) {
+            .button => |x| {
+                self.u(1);
+                self.txt(x.label);
+                self.u(@intFromEnum(x.kind));
+                self.b(x.enabled);
+                self.state(x.wd);
+            },
+            .icon_button => |x| {
+                self.u(2);
+                self.u(@intFromEnum(x.icon));
+                self.u(@intFromEnum(x.kind));
+                self.b(x.enabled);
+                self.state(x.wd);
+            },
+            .toggle => |x| {
+                self.u(3);
+                self.txt(x.label);
+                self.b(x.value);
+                self.state(x.wd);
+            },
+            .checkbox => |x| {
+                self.u(4);
+                self.txt(x.label);
+                self.b(x.value);
+                self.state(x.wd);
+            },
+            .slider => |x| {
+                self.u(5);
+                self.txt(x.label);
+                self.f(x.value);
+                self.b(x.show_value);
+                self.state(x.wd);
+            },
+            .text_field => |x| {
+                self.u(6);
+                self.f(@floatFromInt(x.cursor));
+                self.f(@floatFromInt(x.anchor));
+                self.bytes(x.buffer.buf.items);
+                self.state(x.wd);
+            },
+            .progress => |x| {
+                self.u(7);
+                self.f(x.value);
+            },
+            .separator => |x| {
+                self.u(8);
+                self.b(x.vertical);
+            },
+            .label => |x| {
+                self.u(9);
+                self.txt(x.text);
+                self.f(x.size);
+                self.b(x.bold);
+            },
+            .mono_label => |x| {
+                self.u(10);
+                self.txt(x.text);
+                self.f(x.size);
+            },
+            .panel => |x| {
+                self.u(11);
+                self.txt(x.title);
+            },
+        }
+    }
+};
+
+fn nodeSig(n: *const Node) u64 {
+    var s: Sig = .{};
+    s.f(n.rect.x);
+    s.f(n.rect.y);
+    s.f(n.rect.w);
+    s.f(n.rect.h);
+    s.f(n.clip_rect.x);
+    s.f(n.clip_rect.y);
+    s.f(n.clip_rect.w);
+    s.f(n.clip_rect.h);
+    s.f(n.visual_offset_y);
+    s.style(n.style);
+    if (n.visual) |v| {
+        s.u(0x9e37);
+        s.visual(v);
+    } else s.u(0);
+    // Custom draw callbacks can animate from the clock; assume they do unless
+    // the app marks the node static (a cached wallpaper layer, for instance).
+    for (n.cmds.items) |cmd| switch (cmd) {
+        .custom_draw => |cd| {
+            if (!n.static_draw) s.u(0xdeadbeef);
+            s.u(@intFromPtr(cd.draw));
+            s.u(if (cd.user) |p| @intFromPtr(p) else 0);
+        },
+        else => {},
+    };
+    return s.h;
+}
 
 pub const TextFilter = fn (u21) bool;
 
@@ -301,6 +526,27 @@ pub const Context = struct {
     /// Per-node smoothed hover state, retained across frames by build order.
     node_hover: std.ArrayListUnmanaged(f32) = .empty,
 
+    // ---- incremental repaint state (see nodeSig above) --------------------
+    prev_sigs: std.ArrayListUnmanaged(u64) = .empty,
+    prev_rects: std.ArrayListUnmanaged(Rect) = .empty,
+    prev_w: i32 = 0,
+    prev_h: i32 = 0,
+    has_prev: bool = false,
+    /// Force the next endFrame to rasterize the whole canvas.
+    repaint_full: bool = true,
+    /// True when this frame actually wrote pixels; the host can skip its blit.
+    frame_dirty: bool = true,
+    /// Region repainted this frame (device px), for the perf HUD.
+    damage_rect: Rect = Rect.init(0, 0, 0, 0),
+    /// True while the canvas is being replayed without a damage clip, i.e. the
+    /// frame paints every pixel. Only then is the glass cache trustworthy.
+    full_render: bool = true,
+    /// Bumped whenever the pixels under the glass (backdrop, canvas size)
+    /// change, so cached glass surfaces must be rebuilt.
+    backdrop_gen: u64 = 0,
+    glass_cache: std.ArrayListUnmanaged(GlassCache) = .empty,
+    glass_clock: u32 = 0,
+
     // clipboard callbacks (default: internal memory clipboard)
     clipboard_get: ?*const fn (*Context) ?[]const u8 = null,
     clipboard_set: ?*const fn (*Context, []const u8) void = null,
@@ -313,7 +559,7 @@ pub const Context = struct {
         return .{
             .alloc = alloc,
             .arena = std.heap.ArenaAllocator.init(alloc),
-            .theme = Theme.dark(),
+            .theme = .{},
             .fonts = text_mod.Text.init(alloc),
         };
     }
@@ -332,6 +578,10 @@ pub const Context = struct {
         self.key_events.deinit(self.alloc);
         self.blur_scratch.deinit(self.alloc);
         self.node_hover.deinit(self.alloc);
+        self.prev_sigs.deinit(self.alloc);
+        self.prev_rects.deinit(self.alloc);
+        for (self.glass_cache.items) |*g| self.alloc.free(g.buf);
+        self.glass_cache.deinit(self.alloc);
         self.arena.deinit();
         self.fonts.deinit();
     }
@@ -404,8 +654,7 @@ pub const Context = struct {
         }
     }
 
-    pub fn beginFrame(self: *Context, width: f32, height: f32) void {
-        // clear flags produced by the previous frame's dispatch BEFORE new input
+    pub fn beginFrame(self: *Context, width: f32, height: f32) void {        // clear flags produced by the previous frame's dispatch BEFORE new input
         self.clearFlags();
         // 1. dispatch input against last frame's layout
         // NOTE: keep key_events until endFrame so App.buildUi can handle global shortcuts!
@@ -502,6 +751,12 @@ pub const Context = struct {
         return self.next_auto_id *% 0x9e3779b97f4a7c15;
     }
 
+    /// Drop the damage tracking and rasterize the next frame in full (page
+    /// switches, theme changes, anything the signatures cannot see).
+    pub fn invalidate(self: *Context) void {
+        self.repaint_full = true;
+    }
+
     /// Register an interactive widget for state tracking & input next frame.
     pub fn registerWidget(self: *Context, id: Id, kind: WidgetKind, enabled: bool, focusable: bool, binding: Binding, initial_cursor: usize) void {
         const gop = self.states.getOrPut(self.alloc, id) catch @panic("OOM");
@@ -563,6 +818,7 @@ pub const Context = struct {
             _ = self.measureNode(oi, root_w, root_h);
             self.layoutNode(oi, full, full);
         }
+        perf.mark(.layout);
 
         // write back laid-out rects to persistent state for next frame's input
         for (self.nodes.items) |n| {
@@ -588,6 +844,32 @@ pub const Context = struct {
             }
         }
 
+        self.ensureBlurScratch(cnv.width, cnv.height);
+        self.updateNodeHover(cnv.width, cnv.height);
+
+        // ---- damage tracking: only rasterize what actually changed ----
+        const n_nodes = self.nodes.items.len;
+        var do_full = self.repaint_full or !self.has_prev or self.prev_w != cnv.width or
+            self.prev_h != cnv.height or self.prev_sigs.items.len != n_nodes;
+        var damage = Rect.init(0, 0, 0, 0);
+        if (!do_full) {
+            var dirty_area: f64 = 0;
+            var i: usize = 0;
+            while (i < n_nodes) : (i += 1) {
+                const node = &self.nodes.items[i];
+                const sig = nodeSig(node);
+                if (sig == self.prev_sigs.items[i]) continue;
+                const pad = damagePad(node, self.scale);
+                var d = node.rect;
+                d.y += node.visual_offset_y;
+                d = d.inset(-pad, -pad);
+                damage = rectUnion(damage, d);
+                if (i < self.prev_rects.items.len) damage = rectUnion(damage, self.prev_rects.items[i]);
+                dirty_area += @as(f64, d.w) * @as(f64, d.h);
+            }
+            if (dirty_area > @as(f64, root_w) * @as(f64, root_h) * 0.45) do_full = true;
+        }
+
         // Skip full-screen clear when a full-canvas opaque background will overwrite it.
         var skip_clear = false;
         if (self.nodes.items[self.root_idx].first_child) |ci| {
@@ -596,17 +878,67 @@ pub const Context = struct {
                 skip_clear = true;
             }
         }
-        if (!skip_clear) cnv.clear(self.theme.bg);
-        self.ensureBlurScratch(cnv.width, cnv.height);
-        self.updateNodeHover(cnv.width, cnv.height);
-        self.renderNode(cnv, self.root_idx, 0);
-        if (self.overlay_idx) |oi| self.renderNode(cnv, oi, 0);
+        if (do_full) {
+            if (self.prev_w != cnv.width or self.prev_h != cnv.height) self.invalidateGlass();
+            self.full_render = true;
+            if (!skip_clear) cnv.clear(self.theme.bg);
+            self.renderNode(cnv, self.root_idx, 0);
+            if (self.overlay_idx) |oi| self.renderNode(cnv, oi, 0);
+            self.frame_dirty = true;
+            self.damage_rect = full;
+            self.full_render = false;
+        } else if (damage.w <= 0 or damage.h <= 0) {
+            // Nothing moved: the window keeps the previous frame untouched.
+            self.frame_dirty = false;
+            self.damage_rect = Rect.init(0, 0, 0, 0);
+        } else {
+            // Repaint the dirty region only. The backdrop layer resets it to the
+            // pristine wallpaper, then every node is replayed clipped to it.
+            const dc = damage.intersect(full);
+            const saved = cnv.clip;
+            cnv.setClip(dc);
+            self.renderNode(cnv, self.root_idx, 0);
+            if (self.overlay_idx) |oi| self.renderNode(cnv, oi, 0);
+            cnv.setClip(saved);
+            self.frame_dirty = true;
+            self.damage_rect = dc;
+        }
+
+        if (comptime perf.enabled) {
+            const dw = @max(0.0, self.damage_rect.w);
+            const dh = @max(0.0, self.damage_rect.h);
+            perf.setDamage(do_full, @intFromFloat(dw * dh));
+        }
+
+        // Snapshot signatures/rects for the next frame's damage test.
+        self.prev_sigs.resize(self.alloc, n_nodes) catch {};
+        self.prev_rects.resize(self.alloc, n_nodes) catch {};
+        for (self.nodes.items, 0..) |*node, i| {
+            if (i >= self.prev_sigs.items.len) break;
+            self.prev_sigs.items[i] = nodeSig(node);
+            var d = node.rect;
+            d.y += node.visual_offset_y;
+            const pad = damagePad(node, self.scale);
+            d = d.inset(-pad, -pad);
+            self.prev_rects.items[i] = d;
+        }
+        self.prev_w = cnv.width;
+        self.prev_h = cnv.height;
+        self.has_prev = true;
+        self.repaint_full = false;
+        perf.mark(.paint);
 
         // clean focus if focused widget disappeared
         if (self.focus_id != 0) {
             if (!self.metas.contains(self.focus_id)) self.focus_id = 0;
         }
         self.key_events.clearRetainingCapacity();
+
+        if (comptime perf.enabled) {
+            var cmds: usize = 0;
+            for (self.nodes.items) |n| cmds += n.cmds.items.len;
+            perf.setScene(self.nodes.items.len, cmds);
+        }
     }
 
     /// Determine the topmost floating box under the pointer and animate its lift.
@@ -1269,6 +1601,131 @@ pub const Context = struct {
 
     // ================= render =================
 
+    /// Drop every cached glass surface (call when the wallpaper or size changes).
+    pub fn invalidateGlass(self: *Context) void {
+        self.backdrop_gen +%= 1;
+        for (self.glass_cache.items) |*g| self.alloc.free(g.buf);
+        self.glass_cache.clearRetainingCapacity();
+    }
+
+    inline fn qk(v: f32) u64 {
+        return @as(u32, @bitCast(@as(i32, @intFromFloat(@round(v * 64.0)))));
+    }
+
+    fn glassKey(
+        self: *Context,
+        x0: i32, y0: i32, x1: i32, y1: i32,
+        radius: f32, blur: f32, elev: f32,
+        tint: render.Rgba, border: render.Rgba, shadow: render.Rgba,
+        hi: f32, liquid: bool,
+    ) u64 {
+        var k: u64 = 0xcbf29ce484222325 ^ (self.backdrop_gen *% 0x9e3779b97f4a7c15);
+        const vals = [_]u64{
+            @as(u32, @bitCast(x0)), @as(u32, @bitCast(y0)),
+            @as(u32, @bitCast(x1)), @as(u32, @bitCast(y1)),
+            qk(radius), qk(blur), qk(elev), qk(hi),
+            (@as(u64, tint.r) << 24) | (@as(u64, tint.g) << 16) | (@as(u64, tint.b) << 8) | tint.a,
+            (@as(u64, border.r) << 24) | (@as(u64, border.g) << 16) | (@as(u64, border.b) << 8) | border.a,
+            (@as(u64, shadow.r) << 24) | (@as(u64, shadow.g) << 16) | (@as(u64, shadow.b) << 8) | shadow.a,
+            @intFromBool(liquid),
+        };
+        inline for (vals) |v| {
+            k = (k ^ v) *% 0x100000001b3;
+        }
+        return k;
+    }
+
+    /// Only a clean full frame whose surface lies completely inside the canvas
+    /// and the active clip can be captured or replayed.
+    fn glassCacheable(self: *Context, cnv: *Canvas, x0: i32, y0: i32, x1: i32, y1: i32) bool {
+        if (!self.full_render) return false;
+        if (x0 >= x1 or y0 >= y1) return false;
+        if (x0 < 0 or y0 < 0 or x1 > cnv.width or y1 > cnv.height) return false;
+        const c = cnv.clip;
+        return @as(f32, @floatFromInt(x0)) >= c.x and @as(f32, @floatFromInt(y0)) >= c.y and
+            @as(f32, @floatFromInt(x1)) <= c.right() and @as(f32, @floatFromInt(y1)) <= c.bottom();
+    }
+
+    fn glassTake(self: *Context, key: u64) ?*GlassCache {
+        self.glass_clock +%= 1;
+        for (self.glass_cache.items) |*g| {
+            if (g.key == key) {
+                g.stamp = self.glass_clock;
+                return g;
+            }
+        }
+        return null;
+    }
+
+    fn glassBlit(self: *Context, cnv: *Canvas, e: *const GlassCache) void {
+        _ = self;
+        const w: usize = @intCast(e.w);
+        const dst_stride: usize = @intCast(cnv.width);
+        var y: i32 = 0;
+        while (y < e.h) : (y += 1) {
+            const d = @as(usize, @intCast(e.y + y)) * dst_stride + @as(usize, @intCast(e.x));
+            const srow = @as(usize, @intCast(y)) * w;
+            @memcpy(cnv.px[d .. d + w], e.buf[srow .. srow + w]);
+        }
+    }
+
+    fn glassPut(self: *Context, cnv: *Canvas, key: u64, x0: i32, y0: i32, x1: i32, y1: i32) void {
+        const w: usize = @intCast(x1 - x0);
+        const h: usize = @intCast(y1 - y0);
+        const need = w * h;
+        if (need == 0) return;
+        // Keep the cache bounded: reuse the least recently used slot.
+        var slot: ?*GlassCache = null;
+        for (self.glass_cache.items) |*g| {
+            if (g.key == key) {
+                slot = g;
+                break;
+            }
+        }
+        self.glass_clock +%= 1;
+        if (slot == null) {
+            if (self.glass_cache.items.len >= 24) {
+                var oldest: *GlassCache = &self.glass_cache.items[0];
+                for (self.glass_cache.items) |*g| {
+                    if (g.stamp < oldest.stamp) oldest = g;
+                }
+                slot = oldest;
+            } else {
+                self.glass_cache.append(self.alloc, .{
+                    .key = key,
+                    .x = 0,
+                    .y = 0,
+                    .w = 0,
+                    .h = 0,
+                    .stamp = 0,
+                    .buf = &.{},
+                }) catch return;
+                slot = &self.glass_cache.items[self.glass_cache.items.len - 1];
+            }
+        }
+        const e = slot.?;
+        if (e.buf.len != need) {
+            self.alloc.free(e.buf);
+            e.buf = self.alloc.alloc(u32, need) catch {
+                e.buf = &.{};
+                e.key = 0;
+                return;
+            };
+        }
+        e.key = key;
+        e.x = x0;
+        e.y = y0;
+        e.w = @intCast(w);
+        e.h = @intCast(h);
+        e.stamp = self.glass_clock;
+        const dst_stride: usize = @intCast(cnv.width);
+        var y: usize = 0;
+        while (y < h) : (y += 1) {
+            const d = @as(usize, @intCast(y0 + @as(i32, @intCast(y)))) * dst_stride + @as(usize, @intCast(x0));
+            @memcpy(e.buf[y * w .. y * w + w], cnv.px[d .. d + w]);
+        }
+    }
+
     fn renderNode(self: *Context, cnv: *Canvas, idx: usize, oy: f32) void {
         const node = &self.nodes.items[idx];
         const total_oy = oy + node.visual_offset_y;
@@ -1279,15 +1736,38 @@ pub const Context = struct {
         r.y += total_oy;
         const elev = self.s(if (st.elevation > 0) st.elevation else 12);
         if (st.glass) {
-            if (st.float or st.elevation > 0 or st.shadow) {
-                cnv.elevatedShadow(r, radius, elev, self.theme.shadow);
+            const tint = st.glass_tint orelse self.theme.glass_tint;
+            const gborder = st.glass_border orelse self.theme.glass_border;
+            const liquid = st.glass_liquid or self.theme.liquid_glass;
+            const gblur = self.s(st.glass_blur);
+            const shadowed = st.float or st.elevation > 0 or st.shadow;
+            // Padding that the elevation shadow spreads around the surface.
+            const spad: f32 = if (shadowed) @min(elev, 40) * 2.9 + 26 else 2;
+            // Only the part of the surface that survives clipping ever lands on
+            // the canvas, so the cached block is that clipped box: replaying it
+            // can never touch pixels this node would not have painted.
+            const cx0: i32 = @max(0, @max(@as(i32, @intFromFloat(@floor(r.x - spad))), @as(i32, @intFromFloat(@ceil(cnv.clip.x)))));
+            const cy0: i32 = @max(0, @max(@as(i32, @intFromFloat(@floor(r.y - spad))), @as(i32, @intFromFloat(@ceil(cnv.clip.y)))));
+            const cx1: i32 = @min(cnv.width, @min(@as(i32, @intFromFloat(@ceil(r.right() + spad))), @as(i32, @intFromFloat(@floor(cnv.clip.right())))));
+            const cy1: i32 = @min(cnv.height, @min(@as(i32, @intFromFloat(@ceil(r.bottom() + spad))), @as(i32, @intFromFloat(@floor(cnv.clip.bottom())))));
+            var key: u64 = 0;
+            if (self.full_render and cx1 > cx0 and cy1 > cy0) {
+                key = self.glassKey(cx0, cy0, cx1, cy1, radius, gblur, elev, tint, gborder, self.theme.shadow, st.glass_highlight, liquid);
             }
-            cnv.frostedGlass(
-                r, radius, self.s(st.glass_blur),
-                st.glass_tint orelse self.theme.glass_tint,
-                st.glass_border orelse self.theme.glass_border,
-                st.glass_highlight, self.blur_scratch.items,
-            );
+            const hit: ?*GlassCache = if (key != 0) self.glassTake(key) else null;
+            if (hit) |e| {
+                self.glassBlit(cnv, e);
+            } else {
+                if (shadowed) {
+                    cnv.elevatedShadow(r, radius, elev, self.theme.shadow);
+                }
+                if (liquid) {
+                    cnv.liquidGlass(r, radius, gblur, tint, gborder, st.glass_highlight, self.blur_scratch.items);
+                } else {
+                    cnv.frostedGlass(r, radius, gblur, tint, gborder, st.glass_highlight, self.blur_scratch.items);
+                }
+                if (key != 0) self.glassPut(cnv, key, cx0, cy0, cx1, cy1);
+            }
         } else {
             if (st.float or st.elevation > 0) {
                 cnv.elevatedShadow(r, radius, elev, self.theme.shadow);
@@ -1324,7 +1804,10 @@ pub const Context = struct {
             .border => |c| cnv.strokeRoundRect(c.r, c.radius, c.width, render.withAlpha(c.col, 1.0)),
             .gradient => |c| cnv.fillLinearGradient(c.r, c.radius, c.top, c.bottom),
             .shadow => |c| cnv.dropShadow(c.r, c.radius, c.blur, c.oy, c.col),
-            .glass => |c| cnv.frostedGlass(c.r, c.radius, c.blur, c.tint, c.border, c.highlight, self.blur_scratch.items),
+            .glass => |c| if (c.liquid)
+                cnv.liquidGlass(c.r, c.radius, c.blur, c.tint, c.border, c.highlight, self.blur_scratch.items)
+            else
+                cnv.frostedGlass(c.r, c.radius, c.blur, c.tint, c.border, c.highlight, self.blur_scratch.items),
             .sheen => |c| cnv.glossSheen(c.r, c.radius, c.strength),
             .elevation => |c| cnv.elevatedShadow(c.r, c.radius, c.amount, c.col),
             .circle => |c| cnv.fillCircle(c.cx, c.cy, c.r, c.col),
@@ -1389,8 +1872,8 @@ pub const Context = struct {
                 } else if (ht > 0.005) {
                     cnv.blendRoundRect(br, rad, render.withAlpha(0xffffff, 0.035 * ht));
                 }
-                const bcol = if (b.wd.pressed) t.accent else if (ht > 0.005) render.mixColor(t.border, glow orelse t.accent, 0.55 * ht) else t.border;
-                cnv.strokeRoundRect(br, rad, 1.0, render.withAlpha(bcol, 0.55 + 0.45 * ht));
+                const bcol = if (b.wd.pressed) t.accent else if (ht > 0.005) render.mixColor(t.border, glow orelse t.accent, 0.34 * ht) else t.border;
+                cnv.strokeRoundRect(br, rad, 1.0, render.withAlpha(bcol, 0.30 + 0.30 * ht));
                 if (glow) |gc| {
                     if (ht > 0.005) {
                         cnv.strokeRoundRect(br.inset(-self.s(0.75), -self.s(0.75)), rad + self.s(0.75), self.s(1.2), render.withAlpha(gc, 0.42 * ht));
@@ -1399,8 +1882,8 @@ pub const Context = struct {
                 _ = self.fonts.drawCentered(cnv, br, b.label, self.s(t.font_md), fg, b.kind == .accent);
             },
             .icon_button => |ib| {
-                var bg: Color = 0x242e42; // dark-gray secondary control
-                var fg: Color = 0xdbe4f7;
+                var bg: Color = t.elevated; // milk chip on the glass
+                var fg: Color = t.text;
                 var glow: Color = t.accent_hover;
                 switch (ib.kind) {
                     .accent => {
@@ -1408,11 +1891,11 @@ pub const Context = struct {
                         fg = 0xffffff;
                     },
                     .normal => {
-                        if (ib.wd.pressed) bg = 0x303d58 else if (ib.wd.hovered) bg = 0x2c3850;
+                        if (ib.wd.pressed) bg = t.field else if (ib.wd.hovered) bg = t.panel;
                         glow = t.accent;
                     },
                     .danger => { bg = t.danger; fg = 0xffffff; glow = t.danger; },
-                    .ghost => { bg = if (ib.wd.hovered) 0x242e42 else 0x1b2334; glow = t.accent; },
+                    .ghost => { bg = if (ib.wd.hovered) t.panel else t.field; glow = t.accent; },
                 }
                 const ht = ib.wd.hover_t;
                 const rad = self.s(t.radius_sm);
@@ -1423,7 +1906,7 @@ pub const Context = struct {
                 }
                 cnv.fillRoundRect(ir, rad, bg);
                 cnv.glossSheen(ir, rad, 0.28 + 0.55 * ht);
-                cnv.strokeRoundRect(ir, rad, 1.0, render.withAlpha(render.mixColor(t.border_strong, glow, 0.4 * ht), 0.4 + 0.5 * ht));
+                cnv.strokeRoundRect(ir, rad, 1.0, render.withAlpha(render.mixColor(t.border, glow, 0.32 * ht), 0.26 + 0.34 * ht));
                 if (ht > 0.005) {
                     cnv.strokeRoundRect(ir.inset(-self.s(0.75), -self.s(0.75)), rad + self.s(0.75), self.s(1.2), render.withAlpha(glow, 0.4 * ht));
                 }
@@ -1498,7 +1981,7 @@ pub const Context = struct {
                 if (ht > 0.005) cnv.elevatedShadow(br, rad, self.s(2 + 4 * ht), render.withAlpha(t.accent, 0.26 * ht));
                 cnv.fillRoundRect(br, rad, if (cb.value) t.accent else t.field);
                 cnv.glossSheen(br, rad, 0.25 + 0.4 * ht);
-                cnv.strokeRoundRect(br, rad, 1.2, render.withAlpha(render.mixColor(if (cb.value) t.accent else t.border_strong, t.accent, 0.4 * ht), 0.8 + 0.2 * ht));
+                cnv.strokeRoundRect(br, rad, 1.2, render.withAlpha(render.mixColor(if (cb.value) t.accent else t.border_strong, t.accent, 0.4 * ht), 0.45 + 0.35 * ht));
                 if (cb.value) {
                     const cx = br.centerX();
                     const cy = br.centerY();
@@ -1529,7 +2012,7 @@ pub const Context = struct {
                 const ty = top_y + self.s(7) - track_h * 0.5;
                 const track = Rect.init(r.x + inset, ty, r.w - inset * 2, track_h);
                 cnv.fillRoundRect(track, track_h * 0.5, t.field);
-                cnv.strokeRoundRect(track, track_h * 0.5, 1.0, render.withAlpha(t.border, 0.6));
+                cnv.strokeRoundRect(track, track_h * 0.5, 1.0, render.withAlpha(t.border, 0.35));
                 const ratio: f32 = if (sl.max > sl.min) std.math.clamp((sl.value - sl.min) / (sl.max - sl.min), 0, 1) else 0;
                 const fill_w = (r.w - inset * 2) * ratio;
                 if (fill_w > 1) {
@@ -1548,7 +2031,7 @@ pub const Context = struct {
                 cnv.fillRoundRect(r, rad, t.field);
                 cnv.glossSheen(r, rad, 0.18 + 0.22 * tf.wd.hover_t);
                 const bcol: Color = if (tf.wd.focused) t.accent else if (tf.wd.hovered) render.mixColor(t.border_strong, t.accent, 0.45) else t.border;
-                cnv.strokeRoundRect(r, rad, if (tf.wd.focused) 1.6 else 1.0, render.withAlpha(bcol, 1.0));
+                cnv.strokeRoundRect(r, rad, if (tf.wd.focused) 1.2 else 1.0, render.withAlpha(bcol, if (tf.wd.focused) 0.95 else 0.55));
                 if (tf.wd.focused) {
                     cnv.strokeRoundRect(r.inset(-self.s(2), -self.s(2)), rad + self.s(2), 1, render.withAlpha(t.accent, 0.28));
                 } else if (tf.wd.hover_t > 0.005) {

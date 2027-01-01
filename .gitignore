@@ -3,3 +3,6 @@ zig-out/
 *.tmp
 *_probe.*
 itest_*.png
+perf.log
+perf_detail.log
+perf_hud*.png

@@ -6,6 +6,8 @@ pub const theme = @import("theme.zig");
 pub const context = @import("context.zig");
 pub const widgets = @import("widgets.zig");
 pub const win32 = @import("win32.zig");
+/// Frame instrumentation; a no-op unless the build uses `-Dprofile=true`.
+pub const perf = @import("perf.zig");
 
 pub const Context = context.Context;
 pub const Theme = context.Theme;

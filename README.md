@@ -86,3 +86,18 @@ pub fn main() !void {
     try cpui.win32.runWithPaint(std.heap.page_allocator, "CPUI Demo", 800, 600, 1.0, buildHook, paintHook);
 }
 ```
+
+### 宿主只接受 GUI 子系统（拒绝「黑框」启动）
+
+`runWithPaint*` 入口第一步是 `win32.forbidConsoleHost()`：读取**自身 PE 可选头的
+Subsystem 字段**，若为控制台子系统（`IMAGE_SUBSYSTEM_WINDOWS_CUI = 3`）就直接返回
+`error.ConsoleSubsystemNotAllowed`，不创建任何窗口——因为控制台子系统构建会让 Windows
+在界面前面弹出那个黑色控制台窗口。宿主程序必须这样构建：
+
+```zig
+const exe = b.addExecutable(.{ .name = "myapp", .root_module = app_mod });
+exe.subsystem = .windows; // 关键：GUI 子系统，不再有黑框
+```
+
+运行时可用 `win32.subsystem()` 查询当前二进制的子系统值，`win32.isConsoleSubsystem()`
+返回布尔判断。（不用 `GetConsoleWindow()`：进程未挂控制台时它对控制台程序也返回 NULL。）
