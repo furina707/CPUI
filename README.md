@@ -17,14 +17,37 @@
 - 原生 Win32 窗口宿主，按显示器刷新率 vsync 绘制（EnumDisplaySettingsW + DwmFlush）
 - DPI 感知（PER_MONITOR_AWARE_V2）
 
-## 构建与测试
-```bash
-zig build
-zig build test
+## 快速开始
+
+```zig
+const std = @import("std");
+const cpui = @import("cpui");
+
+fn buildHook(ctx: *cpui.Context) void {
+    _ = ctx.beginBox(.{ .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(12) });
+    if (cpui.button(ctx, "点击我", .accent).clicked) {}
+    ctx.closeBox();
+}
+fn paintHook(_: *cpui.Context, _: *cpui.Canvas) void {}
+
+pub fn main() !void {
+    try cpui.win32.runWithPaint(std.heap.page_allocator, "CPUI Demo", 800, 600, 1.0, buildHook, paintHook);
+}
 ```
-默认 ReleaseFast；调试构建用 `zig build -Drelease=false`。
+
+每一帧的流程：宿主先调用 `beginFrame` 派发上一帧收集的输入事件并清空场景，再调用 `buildHook` 用 `beginBox` / `closeBox` 和控件函数声明这一帧的界面，最后 `endFrame(canvas)` 完成布局、状态更新和光栅化。`paintHook` 在 `endFrame` 之后拿到 `Canvas`，可以直接用底层绘制 API 追加内容。
+
+`cpui.win32` 的窗口宿主入口：
+
+| 入口 | 说明 |
+| --- | --- |
+| `run(alloc, title, w, h, scale, hook)` | 最简窗口 |
+| `runWithPaint(alloc, title, w, h, scale, hook, paintHook)` | 额外提供 `Canvas` 回调 |
+| `runHd(alloc, title, w, h, scale, supersample, hook)` | 带超采样倍率 |
+| `runWithPaintHd(alloc, title, w, h, scale, supersample, hook, paintHook)` | 超采样 + `Canvas` 回调 |
 
 ## 在其他 Zig 项目中使用
+
 在 `build.zig.zon` 中声明依赖：
 ```zig
 .dependencies = .{
@@ -48,7 +71,60 @@ const exe_mod = b.createModule(.{
 ```
 代码中 `@import("cpui")` 即可使用 `Context`、`Canvas`、`widgets`、`win32.runWithPaint` 等。
 
-### 磨砂 / 玻璃 / 悬浮
+## 布局
+
+`ctx.beginBox(style)` 开始一个 Flex 容器，`ctx.closeBox()` 结束；`ctx.beginOverlay()` / `ctx.endOverlay()` 在内容之上叠加一层独立布局（用于玻璃面板等浮层）。
+
+```zig
+_ = ctx.beginBox(.{
+    .dir = .row, .w = .grow(), .h = .px(44),
+    .pad = .xy(12, 8), .gap = 8, .align_items = .center,
+});
+cpui.label(ctx, "标题", 15, 0x1b2233, true);
+_ = cpui.button(ctx, "确定", .accent);
+ctx.closeBox();
+```
+
+- `dir`：`.row` / `.column`
+- `w` / `h`：`.grow()` 填满剩余空间、`.fit()` 包裹内容、`.px(n)` 固定逻辑像素
+- `pad`：`.all(n)` / `.xy(x, y)` 或逐边 `top/right/bottom/left`；`gap`、`align_items`（`.start` / `.center` / `.end` / `.stretch`）
+- 外观：`bg`、`border`、`border_width`、`radius`、`clip`、`shadow`
+- 玻璃/悬浮：`glass`、`glass_liquid`、`glass_blur`、`glass_tint`、`glass_border`、`glass_highlight`、`gloss`、`float`、`elevation`、`hover_lift`、`glow`
+
+## 控件
+
+所有控件都是即时模式函数，每帧调用一次即可；返回值 `WidgetResult` 包含 `clicked` / `changed` / `focused` / `hovered` / `id`。`id` 传 `null` 时按调用顺序自动分配稳定标识。
+
+| 控件 | 调用 |
+| --- | --- |
+| 文本 | `cpui.label(ctx, text, size, col, bold)`、`cpui.monoLabel(ctx, text, size, col)` |
+| 按钮 | `cpui.button(ctx, text, kind)`、`cpui.buttonOpts(ctx, id, text, kind, enabled)` |
+| 图标按钮 | `cpui.iconButton(ctx, id, icon, kind, size)`，图标 `.play` `.pause` `.stop` `.rewind` `.loop` |
+| 开关 | `cpui.toggle(ctx, id, text, *bool)` |
+| 复选框 | `cpui.checkbox(ctx, id, text, *bool)` |
+| 滑块 | `cpui.slider(ctx, id, text, *f32, min, max, step)`、`cpui.sliderEx(ctx, id, text, *f32, min, max, step, width, show_value)` |
+| 进度条 | `cpui.progressBar(ctx, value, max, width)` |
+| 文本输入 | `cpui.textField(ctx, id, *TextBuffer, placeholder, width)` |
+| 分隔线 | `cpui.separator(ctx, vertical)` |
+
+按钮风格：`.normal` / `.accent` / `.danger` / `.ghost`。控件状态通过 `ctx.stateOf(id)` 读取，`State.hover_t` 是平滑后的悬浮进度（0–1），驱动上浮、辉光与顶部高光。
+
+### 自定义绘制
+
+`ctx.customArea(id, style)` 声明一块自定义绘制区域，`ctx.attachCustomDraw(node, drawFn, user)` 绑定回调（`node` 是 `ctx.nodes` 中该区域的节点索引，按 `widget_id` 查找）。回调收到 `Canvas`、`Context`、节点矩形和用户指针：
+
+```zig
+fn drawDeco(cnv: *cpui.Canvas, ctx: *cpui.Context, r: cpui.Rect, _: ?*anyopaque) void {
+    const old = cnv.pushClip(r);
+    defer cnv.setClip(old);
+    cnv.fillRoundRect(r, 10 * ctx.scale, 0x0a84ff);
+}
+```
+
+`Canvas` 提供 `fillRect`、`fillRoundRect`、`blendRoundRect`、`strokeRoundRect`、`fillTriangle`、`fillCircle`、`strokeLine`、`fillLinearGradient`、`blendLinearGradient`、`glossSheen`、`dropShadow`、`elevatedShadow`、`blurBackdrop`、`frostedGlass`、`liquidGlass`、`blendAlphaBitmap` 等底层绘制函数。
+
+## 磨砂 / 玻璃 / 悬浮
+
 ```zig
 // 磨砂玻璃悬浮卡片：模糊背景 + 半透明着色 + 高光内描边 + 多层柔和阴影
 _ = cpui.glassBox(ctx, .{
@@ -59,33 +135,45 @@ _ = cpui.glassBox(ctx, .{
 cpui.label(ctx, "玻璃面板", 15, 0xffffff, true);
 ctx.closeBox();
 ```
-也可直接在 `BoxStyle` 中设置 `glass / glass_blur / glass_tint / glass_border / gloss / float / elevation / hover_lift / glow`，
-或在 `Canvas` 层调用 `blurBackdrop`、`frostedGlass`、`blendLinearGradient`、`glossSheen`、`elevatedShadow`。
-所有控件（按钮、图标按钮、开关、复选框、滑块、输入框）均带平滑悬浮进度 `State.hover_t`，驱动上浮、辉光与顶部高光。
 
-### 高清化 / 超采样
+`cpui.glassBox` 打开一个磨砂玻璃容器（等价于 `BoxStyle.glass = true`），`cpui.floatBox` 打开一个悬浮容器（`float` + 默认 `elevation`/`hover_lift`）。也可以直接在 `BoxStyle` 中设置 `glass / glass_blur / glass_tint / glass_border / gloss / float / elevation / hover_lift / glow`，或在 `Canvas` 层调用 `blurBackdrop`、`frostedGlass`、`liquidGlass`、`blendLinearGradient`、`glossSheen`、`elevatedShadow`。
+
+`Theme` 提供全套设计令牌（表面、边框、文本、玻璃着色、阴影、强调色、圆角、字号、控件尺寸），通过 `ctx.setTheme(...)` 整体替换；单个表面可用 `glass_tint` / `bg` 覆盖。
+
+## 高清化 / 超采样
+
 - 窗口宿主已启用 `PER_MONITOR_AWARE_V2`，默认按真实 DPI 物理像素渲染；调用 `cpui.win32.runHd(..., 2, hook)` 可开启 2× 超采样（SSAA），离屏渲染后经盒式滤波降采样到物理像素，文字与圆角边缘更锐利。
 - 离线导出时可将 `ctx.scale = 2` 并以 2× 画布尺寸渲染，再调用 `canvas.downsample(alloc, 2)` 得到超采样抗锯齿的 1× PNG，或直接保存 2× 高清图。
 - 半透明混合与光泽渐变使用 4×4 Bayer 有序抖动，避免大面积平滑渐变出现 8-bit 色带。
 
-最小示例：
+## 输入与事件
+
+`ctx.pushEvent(...)` 注入事件，在下一帧 `beginFrame` 时派发：
+
 ```zig
-const std = @import("std");
-const cpui = @import("cpui");
-
-fn buildHook(ctx: *cpui.Context) void {
-    _ = ctx.beginBox(.{ .dir = .column, .w = .grow(), .h = .grow(), .pad = .all(12) });
-    if (cpui.button(ctx, "点击我", .accent).clicked) {}
-    ctx.closeBox();
-}
-fn paintHook(_: *cpui.Context, _: *cpui.Canvas) void {}
-
-pub fn main() !void {
-    try cpui.win32.runWithPaint(std.heap.page_allocator, "CPUI Demo", 800, 600, 1.0, buildHook, paintHook);
-}
+ctx.pushEvent(.{ .kind = .mouse_move, .x = 120, .y = 80 });
+ctx.pushEvent(.{ .kind = .mouse_down, .x = 120, .y = 80 });
+ctx.pushEvent(.{ .kind = .mouse_up, .x = 120, .y = 80 });
+ctx.pushEvent(.{ .kind = .char, .char = 'a' });
 ```
 
-### 宿主只接受 GUI 子系统（拒绝「黑框」启动）
+事件类型：`mouse_move` / `mouse_down` / `mouse_up` / `wheel` / `hwheel` / `key_down` / `key_up` / `char` / `right_down` / `right_up` / `middle_down` / `middle_up`。焦点、Tab 遍历、文本选择/复制/粘贴和滑块拖拽都由 `Context` 内部路由；系统剪贴板通过 `clipboard_get` / `clipboard_set` 回调接入（Win32 宿主已提供）。
+
+## 性能
+
+- 每帧只重绘发生变化的节点（脏矩形追踪，基于节点签名），没有变化的帧不产生任何光栅化工作。
+- 全帧渲染时磨砂玻璃表面按几何+材质+背景代次缓存，命中后直接回放像素。
+- 玻璃的局部重绘会把脏区扩展到模糊采样支撑区，保证模糊读到的都是本帧背景。
+
+## 构建与测试
+
+```bash
+zig build
+zig build test
+```
+默认 ReleaseFast；调试构建用 `zig build -Drelease=false`。
+
+## 宿主只接受 GUI 子系统（拒绝「黑框」启动）
 
 `runWithPaint*` 入口第一步是 `win32.forbidConsoleHost()`：读取**自身 PE 可选头的
 Subsystem 字段**，若为控制台子系统（`IMAGE_SUBSYSTEM_WINDOWS_CUI = 3`）就直接返回

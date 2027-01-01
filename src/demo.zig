@@ -53,9 +53,8 @@ fn drawBackdrop(cnv: *cpui.Canvas, _: *cpui.Context, r: cpui.Rect, user: ?*anyop
 
 fn addImageBackdrop(ctx: *cpui.Context, bd: *const Backdrop) void {
     _ = ctx.beginBox(.{ .dir = .column, .w = .grow(), .h = .grow(), .bg = ctx.theme.bg });
-    const idx = ctx.customArea(BACKDROP_ID, .{ .w = .grow(), .h = .grow(), .clip = true });
+    _ = ctx.customArea(BACKDROP_ID, .{ .w = .grow(), .h = .grow(), .clip = true });
     ctx.attachCustomDraw(findNodeByWidget(ctx, BACKDROP_ID), drawBackdrop, @constCast(bd));
-    _ = idx;
     ctx.closeBox();
 }
 
@@ -418,8 +417,6 @@ fn renderGraphics(alloc: std.mem.Allocator, path: []const u8, bd: *const Backdro
     var cnv = try cpui.Canvas.init(alloc, W, H);
     defer alloc.free(cnv.px);
 
-    const HOVER_CARD = cpui.hashId(9, "hover_card");
-    _ = HOVER_CARD;
     for (0..10) |_| {
         ctx.time_ms +%= 16;
         ctx.pushEvent(.{ .kind = .mouse_move, .x = @as(f32, @floatFromInt(W)) * 0.5, .y = @as(f32, @floatFromInt(H)) * 0.375 });
