@@ -601,6 +601,38 @@ test "FontBuilder produces a TTF that CPUI parses, maps and rasterizes" {
         if (a > 0) covered += 1;
     }
     try testing.expect(covered > 20);
+
+    // Guard against loca/cmap off-by-one: 'A' is a 3-edge triangle,
+    // 'B' is a 4-edge box; they must not read each other's outlines.
+    var ea = std.ArrayListUnmanaged(text_mod.Edge).empty;
+    defer ea.deinit(alloc);
+    try font.collectEdges(alloc, font.glyphIndex('A'), &ea);
+    try testing.expectEqual(@as(usize, 3), ea.items.len);
+    var eb = std.ArrayListUnmanaged(text_mod.Edge).empty;
+    defer eb.deinit(alloc);
+    try font.collectEdges(alloc, font.glyphIndex('B'), &eb);
+    try testing.expectEqual(@as(usize, 4), eb.items.len);
+}
+
+test "buildSfBold generates all 95 printable ASCII glyphs" {
+    const alloc = testing.allocator;
+    var fb = try cpui.buildSfBold(alloc);
+    defer fb.deinit();
+    try testing.expectEqual(@as(usize, 95), fb.glyphs.items.len);
+
+    var font = try fb.toFont();
+    defer font.deinit(alloc);
+    for (0x20..0x7f) |cp| {
+        try testing.expect(font.hasGlyph(@intCast(cp)));
+    }
+    // A bold stem must actually rasterize with nonzero coverage.
+    const r = (try font.rasterize(alloc, font.glyphIndex('I'), 32.0)).?;
+    defer alloc.free(r.bitmap);
+    var ink: usize = 0;
+    for (r.bitmap) |a| {
+        if (a > 0) ink += 1;
+    }
+    try testing.expect(ink > 100);
 }
 
 test "Text.setFontBytes installs a programmatic font for UI rendering" {

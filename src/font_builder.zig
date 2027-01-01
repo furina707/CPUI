@@ -89,7 +89,15 @@ pub const FontBuilder = struct {
     pub fn fontBytes(self: *FontBuilder) ![]u8 {
         const glyphs = try self.alloc.dupe(Glyph, self.glyphs.items);
         defer self.alloc.free(glyphs);
-        std.mem.sort(Glyph, glyphs, {}, lessGlyph);
+        var si: usize = 1;
+        while (si < glyphs.len) : (si += 1) {
+            const key = glyphs[si];
+            var j = si;
+            while (j > 0 and glyphs[j - 1].codepoint > key.codepoint) : (j -= 1) {
+                glyphs[j] = glyphs[j - 1];
+            }
+            glyphs[j] = key;
+        }
         for (glyphs, 0..) |g, i| {
             if (i > 0 and g.codepoint == glyphs[i - 1].codepoint) return error.DuplicateGlyph;
             if (g.codepoint > 0xffff) return error.CodepointOutOfRange;
@@ -101,7 +109,7 @@ pub const FontBuilder = struct {
         defer glyf.deinit(self.alloc);
         var loca = std.ArrayListUnmanaged(u32).empty;
         defer loca.deinit(self.alloc);
-        try loca.append(self.alloc, 0); // empty .notdef
+        try loca.append(self.alloc, 0); // .notdef starts at 0 (empty)
 
         var bbox = Box{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 };
         var max_points: u16 = 0;
@@ -112,6 +120,7 @@ pub const FontBuilder = struct {
         var x_max_extent: i16 = 0;
 
         for (glyphs) |g| {
+            try loca.append(self.alloc, @intCast(glyf.items.len)); // this glyph's start
             advance_max = @max(advance_max, g.advance);
             min_lsb = @min(min_lsb, g.lsb);
             if (g.points.len > 0) {
@@ -125,8 +134,8 @@ pub const FontBuilder = struct {
             }
             try appendSimpleGlyph(self.alloc, &glyf, g);
             while (glyf.items.len % 4 != 0) try glyf.append(self.alloc, 0);
-            try loca.append(self.alloc, @intCast(glyf.items.len));
         }
+        try loca.append(self.alloc, @intCast(glyf.items.len)); // final end offset
 
         const loca_bytes = try allocU32Array(self.alloc, loca.items);
         defer self.alloc.free(loca_bytes);
@@ -232,10 +241,6 @@ pub const FontBuilder = struct {
 
 const Tbl = struct { tag: *const [4]u8, bytes: []const u8 };
 const Box = struct { x0: i16, y0: i16, x1: i16, y1: i16 };
-
-fn lessGlyph(_: void, a: Glyph, b: Glyph) bool {
-    return a.codepoint < b.codepoint;
-}
 
 fn boxOf(points: []const Point) Box {
     var b = Box{ .x0 = points[0].x, .y0 = points[0].y, .x1 = points[0].x, .y1 = points[0].y };

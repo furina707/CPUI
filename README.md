@@ -169,6 +169,8 @@ try fb.writeTtf("myfont.ttf");
 
 `units_per_em`、`ascent`、`descent`、`line_gap` 可在构建前直接改 `FontBuilder` 的字段调整度量；`toFont()` 返回一个可直接 `rasterize` 的 `TrueTypeFont`。导出的是标准 TrueType（cmap format 4 + glyf/loca/hmtx/head/hhea/maxp/name/post），可被 FreeType 等外部光栅器加载。
 
+库还内置了 `cpui.buildSfBold(alloc)`：以笔画骨架 + 圆头胶囊轮廓生成一套完整 ASCII（95 个可打印字符）的 SF Pro Rounded Bold 风格粗体，可 `writeTtf` 导出或经 `setFontBytes` 直接装入 UI；现成的导出文件见 `assets/CPUI-SF-Bold.ttf`。
+
 ## 高清化 / 超采样
 
 - 窗口宿主已启用 `PER_MONITOR_AWARE_V2`，默认按真实 DPI 物理像素渲染；调用 `cpui.win32.runHd(..., 2, hook)` 可开启 2× 超采样（SSAA），离屏渲染后经盒式滤波降采样到物理像素，文字与圆角边缘更锐利。
