@@ -1,4 +1,4 @@
-//! Pure Zig text engine: TrueType outlines parsed & rasterized by `ttf.zig`
+//! Pure Zig text engine: TrueType outlines parsed & rasterized in this file
 //! with multi-font fallback (Latin -> CJK). Zero C, zero libc.
 const std = @import("std");
 const render = @import("render.zig");
