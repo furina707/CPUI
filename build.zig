@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
     demo_mod.addOptions("build_options", build_options);
     const demo_exe = b.addExecutable(.{ .name = "cpui-demo", .root_module = demo_mod });
     const demo_run = b.addRunArtifact(demo_exe);
-    const demo_step = b.step("demo", "Render component showcase PNGs (widgets.png, graphics.png)");
+    const demo_step = b.step("demo", "Render showcase previews (widgets.png animated APNG, graphics.png)");
     demo_step.dependOn(&demo_run.step);
 
     // Interactive showcase window: zig build app [-Dprofile=true]

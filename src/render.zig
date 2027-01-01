@@ -174,9 +174,28 @@ pub const Canvas = struct {
         };
     }
 
-    /// `col` is 0xRRGGBB
+    /// `col` is 0xRRGGBB. Honors the current clip rect: a partial repaint of a
+    /// custom-drawn backdrop (drawBackdrop + damage rects) must not wipe the
+    /// rest of the canvas. Full-clip clears keep the single-memset fast path.
     pub fn clear(self: *Canvas, col: Color) void {
-        @memset(self.px, 0xff000000 | col);
+        const c = 0xff000000 | col;
+        const x0: i32 = @intFromFloat(@max(0, self.clip.x));
+        const y0: i32 = @intFromFloat(@max(0, self.clip.y));
+        const x1: i32 = @intFromFloat(@min(@as(f32, @floatFromInt(self.width)), self.clip.right()));
+        const y1: i32 = @intFromFloat(@min(@as(f32, @floatFromInt(self.height)), self.clip.bottom()));
+        if (x1 <= x0 or y1 <= y0) return;
+        if (x0 == 0 and y0 == 0 and x1 == self.width and y1 == self.height) {
+            @memset(self.px, c);
+            return;
+        }
+        const w: usize = @intCast(self.width);
+        const ux0: usize = @intCast(x0);
+        const ux1: usize = @intCast(x1);
+        var y = y0;
+        while (y < y1) : (y += 1) {
+            const base: usize = @as(usize, @intCast(y)) * w;
+            @memset(self.px[base + ux0 .. base + ux1], c);
+        }
     }
 
     pub fn pushClip(self: *Canvas, r: Rect) Rect {

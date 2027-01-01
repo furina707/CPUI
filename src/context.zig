@@ -283,8 +283,10 @@ const Sig = struct {
         self.u(@intFromBool(v));
     }
     fn txt(self: *Sig, s: []const u8) void {
-        self.u(@intFromPtr(s.ptr));
+        // Hash the CONTENT, not the slice identity: labels that rewrite a
+        // stable buffer in place (clocks, counters) must still invalidate.
         self.u(s.len);
+        for (s) |c| self.u(c);
     }
     fn col(self: *Sig, c: render.Rgba) void {
         self.u(@as(u32, @bitCast(c)));
