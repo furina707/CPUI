@@ -4,8 +4,8 @@
 原为 DAW 项目 [DAW](https://github.com/furina707/DAW) 的界面层，现独立为可复用库。
 
 ## 效果预览
-![widgets](widgets.png)
-![graphics](graphics.png)
+![widgets](assets/widgets.png)
+![graphics](assets/graphics.png)
 
 ## 特性
 - 软件光栅化：抗锯齿圆角矩形、渐变、多层悬浮阴影、高斯近似磨砂模糊、玻璃高光、圆形、线条、文本（含中文/数字字体）、PNG 导出

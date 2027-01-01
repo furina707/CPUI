@@ -517,7 +517,7 @@ pub fn main() !void {
     const widgets_bd = Backdrop{ .img = &img, .cover = .{ .focus_x = 0.402, .focus_y = 0.458, .zoom = 1.35 } };
     const graphics_bd = Backdrop{ .img = &img, .cover = .{ .focus_x = 0.365, .focus_y = 0.458, .zoom = 1.25 } };
 
-    try renderWidgetsAnim(alloc, "widgets.png", &widgets_bd);
-    try renderGraphics(alloc, "graphics.png", &graphics_bd);
+    try renderWidgetsAnim(alloc, "assets/widgets.png", &widgets_bd);
+    try renderGraphics(alloc, "assets/graphics.png", &graphics_bd);
     std.debug.print("CPUI demo wrote animated widgets.png (APNG) and graphics.png\n", .{});
 }
