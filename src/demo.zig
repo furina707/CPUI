@@ -182,6 +182,15 @@ fn buildWidgetsUi(ctx: *cpui.Context, bd: *const Backdrop, st: *DemoState) void 
     ctx.endOverlay();
 }
 
+/// Use the built-in programmatic SF-style bold face for Latin/digits/punctuation;
+/// CJK glyphs fall back to the theme's CJK face automatically.
+fn useBoldFont(ctx: *cpui.Context, alloc: std.mem.Allocator) !void {
+    var fb = try cpui.buildSfBold(alloc);
+    defer fb.deinit();
+    try ctx.fonts.setFontBytes(alloc, .primary, try fb.fontBytes());
+    try ctx.fonts.setFontBytes(alloc, .bold, try fb.fontBytes());
+}
+
 fn rectOf(ctx: *cpui.Context, id: cpui.Id) cpui.Rect {
     const m = ctx.metas.get(id) orelse @panic("demo: widget meta missing");
     return m.rect;
@@ -246,6 +255,7 @@ fn renderWidgetsAnim(alloc: std.mem.Allocator, path: []const u8, bd: *const Back
     var ctx = cpui.Context.init(alloc);
     ctx.scale = HD;
     defer ctx.deinit();
+    try useBoldFont(&ctx, alloc);
     var cnv = try cpui.Canvas.init(alloc, W, H);
     defer alloc.free(cnv.px);
 
@@ -414,6 +424,7 @@ fn renderGraphics(alloc: std.mem.Allocator, path: []const u8, bd: *const Backdro
     var ctx = cpui.Context.init(alloc);
     ctx.scale = HD;
     defer ctx.deinit();
+    try useBoldFont(&ctx, alloc);
     var cnv = try cpui.Canvas.init(alloc, W, H);
     defer alloc.free(cnv.px);
 
