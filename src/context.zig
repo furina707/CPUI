@@ -870,6 +870,29 @@ pub const Context = struct {
                 dirty_area += @as(f64, d.w) * @as(f64, d.h);
             }
             if (dirty_area > @as(f64, root_w) * @as(f64, root_h) * 0.45) do_full = true;
+            // A frosted surface blurs the canvas in a margin around its rect, so
+            // a partial repaint has to refresh the backdrop over that whole
+            // support region too - otherwise the blur reads the previous
+            // frame's glass there and the surface picks up visible noise.
+            if (!do_full and !damage.isEmpty()) {
+                var gi: usize = 0;
+                while (gi < n_nodes) : (gi += 1) {
+                    const node = &self.nodes.items[gi];
+                    if (!node.style.glass) continue;
+                    var gr = node.rect;
+                    gr.y += node.visual_offset_y;
+                    const blur = self.s(node.style.glass_blur);
+                    const cap: f32 = @min(160, @as(f32, @floatFromInt(@max(8, @divTrunc(@min(cnv.width, cnv.height), 4)))));
+                    const rad: i32 = @intFromFloat(@round(std.math.clamp(blur, 0, cap)));
+                    const rad2: i32 = @max(1, @divTrunc(rad, 2));
+                    const margin: f32 = @as(f32, @floatFromInt(rad + rad2 + 1));
+                    const pad = @max(margin, damagePad(node, self.scale));
+                    const support = gr.inset(-pad, -pad);
+                    if (support.intersect(damage).isEmpty()) continue;
+                    damage = rectUnion(damage, support);
+                }
+                if (@as(f64, damage.w) * @as(f64, damage.h) > @as(f64, root_w) * @as(f64, root_h) * 0.45) do_full = true;
+            }
         }
 
         // Skip full-screen clear when a full-canvas opaque background will overwrite it.
