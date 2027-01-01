@@ -11,7 +11,9 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "profile", profile);
 
     // Pure-Zig CPUI UI library (Windows: user32/gdi32/dwmapi/kernel32)
-    const mod = b.createModule(.{
+    // Exported as a package module so downstream projects can use
+    // `b.dependency("cpui", ...).module("cpui")`.
+    const mod = b.addModule("cpui", .{
         .root_source_file = b.path("src/cpui.zig"),
         .target = target,
         .optimize = optimize,
